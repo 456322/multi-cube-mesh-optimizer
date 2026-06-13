@@ -28,6 +28,8 @@
     function registerEvents() {
         addListener('render_frame', handleRenderFrameForDragScheduler);
         addListener('render_frame', () => syncAnimationSelectionHelper(false));
+        addListener('display_animation_frame', () => scheduleAnimationProxyVisualSync(true));
+        addListener('display_default_pose', () => scheduleAnimationProxyVisualSync(true));
         addListener('init_edit', handleUndoRenderInitEdit);
         addListener('finished_edit', scheduleRebuild);
         addListener('finished_edit', handleUndoRenderFinishedEdit);
@@ -36,6 +38,9 @@
         addListener('update_selection', refreshNativeVertexSnapSelection);
         addListener('update_selection', handleSelectionHighlightResidueUpdate);
         addListener('update_selection', refreshOutlinerSelectionStateNow);
+        addListener('update_selection', () => {
+            if (shouldUseAnimationProxyMode()) scheduleAnimationProxyVisualSync(true);
+        });
         addListener('undo', data => handleUndoRedo('undo', data));
         addListener('redo', data => handleUndoRedo('redo', data));
         addListener('change_texture', data => {
@@ -117,7 +122,7 @@
     Plugin.register(PLUGIN_ID, {
         title: 'Multi Cube Mesh Optimizer',
         author: 'AI Assistant',
-        description: '将多 Cube 模型按 Group Chunk 合并为 three.js Mesh 进行预览优化。',
+        description: '面向大量 Cube 模型的视口性能优化插件。通过代理 Mesh、按需恢复、UV 面板性能模式和 4.12 兼容同步，降低查看、选择和编辑时的卡顿。',
         icon: 'view_in_ar',
         version: VERSION,
         variant: 'both',
@@ -154,6 +159,7 @@
             uninstallCubeHighlightPatch();
             uninstallRaycasterPatch();
             uninstallAnimationRaycastPatch();
+            uninstallAnimationSyncPatch();
             uninstallPrecisionToolRaycastPatch();
             uninstallToolSelectPatch();
             uninstallViewModeCompatPatch();

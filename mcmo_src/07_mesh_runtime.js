@@ -198,7 +198,7 @@
         return cubes;
     }
 
-    function getAnimationSelectionSignature(target, cubes) {
+    function getAnimationSelectionSignature(target, cubes, includeCubeMatrices) {
         const mesh = target && target.mesh;
         const parts = [
             target && (target.uuid || target.name || target.type) || '',
@@ -222,6 +222,23 @@
                 );
             }
         }
+        if (includeCubeMatrices) cubes.forEach(cube => safe(() => {
+            const cubeMesh = cube && cube.mesh;
+            if (!cubeMesh) return;
+            const matrixWorld = updateCubeMeshWorldMatrix(cube);
+            const elements = matrixWorld && matrixWorld.elements;
+            parts.push(cube.uuid || cube.name || '');
+            if (elements && elements.length) {
+                parts.push(Array.from(elements).map(qn).join(','));
+            } else {
+                const p = cubeMesh.position, r = cubeMesh.rotation, s = cubeMesh.scale;
+                parts.push(
+                    p && [p.x, p.y, p.z].map(qn).join(',') || '',
+                    r && [r.x, r.y, r.z].map(qn).join(',') || '',
+                    s && [s.x, s.y, s.z].map(qn).join(',') || ''
+                );
+            }
+        }));
         return parts.join('|');
     }
 
@@ -301,7 +318,7 @@
             disposeAnimationSelectionHelper();
             return;
         }
-        const signature = getAnimationSelectionSignature(target, cubes);
+        const signature = getAnimationSelectionSignature(target, cubes, !!force);
         if (!force && mcmo_animation_selection_target === target && mcmo_animation_selection_signature === signature) return;
 
         const positions = [];
@@ -332,6 +349,266 @@
         if (helper.lines.updateMatrixWorld) helper.lines.updateMatrixWorld(true);
         mcmo_animation_selection_target = target;
         mcmo_animation_selection_signature = signature;
+    }
+
+    function addAnimationOnionSkinTargetCubes(target, out) {
+        if (!target || !out) return;
+        getAnimationTargetCubes(target).forEach(cube => {
+            if (cube && cube.mesh) out.add(cube);
+        });
+    }
+
+    function getAnimationOnionSkinTargetCubes() {
+        const result = new Set();
+        safe(() => {
+            if (typeof Group !== 'undefined' && Array.isArray(Group.multi_selected)) {
+                Group.multi_selected.forEach(group => addAnimationOnionSkinTargetCubes(group, result));
+            }
+            if (typeof Outliner !== 'undefined' && Array.isArray(Outliner.selected)) {
+                Outliner.selected.forEach(node => {
+                    if (!node) return;
+                    if (node.constructor && node.constructor.animator) addAnimationOnionSkinTargetCubes(node, result);
+                    else if ((typeof Cube !== 'undefined' && node instanceof Cube) || node.type === 'cube') result.add(node);
+                });
+            }
+            if (typeof Cube !== 'undefined' && Array.isArray(Cube.selected)) {
+                Cube.selected.forEach(cube => { if (cube && cube.mesh) result.add(cube); });
+            }
+            const selectedAnimator = typeof Timeline !== 'undefined' && Timeline && Timeline.selected_animator;
+            if (selectedAnimator) {
+                const node = (typeof selectedAnimator.getGroup === 'function' && selectedAnimator.getGroup())
+                    || (typeof selectedAnimator.getElement === 'function' && selectedAnimator.getElement())
+                    || selectedAnimator.group
+                    || selectedAnimator.element
+                    || null;
+                addAnimationOnionSkinTargetCubes(node, result);
+            }
+            if (typeof Animation !== 'undefined' && Animation.selected && Animation.selected.animators) {
+                Object.keys(Animation.selected.animators).forEach(key => {
+                    const animator = Animation.selected.animators[key];
+                    if (!animator || !animator.selected) return;
+                    const node = (typeof animator.getGroup === 'function' && animator.getGroup())
+                        || (typeof animator.getElement === 'function' && animator.getElement())
+                        || animator.group
+                        || animator.element
+                        || null;
+                    addAnimationOnionSkinTargetCubes(node, result);
+                });
+            }
+        });
+        if (result.size) {
+            return Array.from(result).filter(cube => cube && cube.mesh && isCubeEffectivelyVisible(cube));
+        }
+        const target = getAnimationSelectionTarget();
+        const cubes = target ? getAnimationTargetCubes(target) : [];
+        if (cubes.length) return cubes.filter(cube => cube && cube.mesh && isCubeEffectivelyVisible(cube));
+        return safe(() => {
+            if (typeof Cube === 'undefined' || !Array.isArray(Cube.all)) return [];
+            return Cube.all.filter(cube => cube && cube.mesh && cube.selected && isCubeEffectivelyVisible(cube));
+        }, []);
+    }
+
+    function isAnimationOnionSkinSelective() {
+        return !!safe(() => {
+            const item = typeof BarItems !== 'undefined' && BarItems.animation_onion_skin;
+            const options = item && item.tool_config && item.tool_config.options;
+            return options && options.selective;
+        }, false);
+    }
+
+    function isAnimationOnionSkinEnabled() {
+        return !!safe(() => {
+            const item = typeof BarItems !== 'undefined' && BarItems.animation_onion_skin;
+            return item && item.value;
+        }, false);
+    }
+
+    function beginAnimationOnionSkinNativeOutlineSync() {
+        if (!shouldUseAnimationProxyMode()) return false;
+        if (!isAnimationOnionSkinEnabled()) return false;
+        animation_onion_skin_depth++;
+        if (animation_onion_skin_depth > 1) return true;
+
+        const selective = isAnimationOnionSkinSelective();
+        const targetCubes = new Set(getAnimationOnionSkinTargetCubes());
+        animation_onion_skin_mesh_stash = [];
+        animation_onion_skin_selection_stash = [];
+
+        safe(() => {
+            if (selective) {
+                collectCubes().forEach(cube => {
+                    if (!cube || !cube.mesh || !isCubeEffectivelyVisible(cube)) return;
+                    animation_onion_skin_selection_stash.push({ cube, selected: !!cube.selected });
+                    cube.selected = targetCubes.has(cube);
+                });
+            }
+
+            const source = selective
+                ? Array.from(targetCubes)
+                : (state.hidden_cubes && state.hidden_cubes.size ? Array.from(state.hidden_cubes) : collectCubes());
+            source.forEach(cube => {
+                if (!cube || !cube.mesh || !isCubeEffectivelyVisible(cube)) return;
+                const rs = render_state_map.get(cube);
+                if (!rs || !rs.parent) return;
+                const mesh = cube.mesh;
+                animation_onion_skin_mesh_stash.push({
+                    cube,
+                    mesh,
+                    parent: mesh.parent || null,
+                    visible: mesh.visible,
+                    geometry: mesh.geometry,
+                    material: mesh.material,
+                    raycast: mesh.raycast,
+                    outlineVisible: mesh.outline ? mesh.outline.visible : undefined,
+                    userData: mesh.userData ? {
+                        mcmo_original_cube_detached: mesh.userData.mcmo_original_cube_detached,
+                        ignore_raycast: mesh.userData.ignore_raycast,
+                        no_raycast: mesh.userData.no_raycast
+                    } : null
+                });
+                if (rs.geometry && mesh.geometry !== rs.geometry) mesh.geometry = rs.geometry;
+                if (rs.drawRange && mesh.geometry && mesh.geometry.setDrawRange) {
+                    mesh.geometry.setDrawRange(rs.drawRange.start, rs.drawRange.count);
+                }
+                if (mesh.material !== rs.material) mesh.material = rs.material;
+                mesh.visible = true;
+                if (mesh.userData) {
+                    delete mesh.userData.mcmo_original_cube_detached;
+                    delete mesh.userData.ignore_raycast;
+                    delete mesh.userData.no_raycast;
+                }
+                if (mesh.parent !== rs.parent && rs.parent.add) rs.parent.add(mesh);
+                updateCubeMeshWorldMatrix(cube);
+                if (mesh.outline) {
+                    mesh.outline.visible = true;
+                    if (mesh.outline.updateMatrixWorld) mesh.outline.updateMatrixWorld(true);
+                }
+            });
+        });
+        return true;
+    }
+
+    function endAnimationOnionSkinNativeOutlineSync() {
+        if (!animation_onion_skin_depth) return;
+        animation_onion_skin_depth--;
+        if (animation_onion_skin_depth > 0) return;
+
+        const meshStash = animation_onion_skin_mesh_stash || [];
+        const selectionStash = animation_onion_skin_selection_stash || [];
+        animation_onion_skin_mesh_stash = null;
+        animation_onion_skin_selection_stash = null;
+
+        selectionStash.forEach(item => safe(() => {
+            if (item && item.cube) item.cube.selected = item.selected;
+        }));
+
+        meshStash.forEach(item => safe(() => {
+            if (!item || !item.cube || !item.mesh) return;
+            const cube = item.cube;
+            const mesh = item.mesh;
+            const rs = render_state_map.get(cube);
+            if (rs && rs.geometry && mesh.geometry !== rs.geometry) mesh.geometry = rs.geometry;
+            if (rs && rs.drawRange && mesh.geometry && mesh.geometry.setDrawRange) {
+                mesh.geometry.setDrawRange(rs.drawRange.start, rs.drawRange.count);
+            }
+            if (rs && mesh.material !== rs.material) mesh.material = rs.material;
+            mesh.raycast = item.raycast;
+            if (mesh.userData && item.userData) {
+                ['mcmo_original_cube_detached', 'ignore_raycast', 'no_raycast'].forEach(key => {
+                    if (item.userData[key] === undefined) delete mesh.userData[key];
+                    else mesh.userData[key] = item.userData[key];
+                });
+            }
+            if (mesh.outline && item.outlineVisible !== undefined) mesh.outline.visible = item.outlineVisible;
+            const hidden = state.hidden_cubes && state.hidden_cubes.has(cube);
+            const restored = mcmo_restored_cubes && mcmo_restored_cubes.has(cube);
+            if (hidden && !restored) {
+                hideCube(cube);
+            } else {
+                mesh.visible = item.visible;
+                if (item.parent && mesh.parent !== item.parent && item.parent.add) item.parent.add(mesh);
+            }
+        }));
+    }
+
+    function scheduleAnimationProxyVisualSync(force) {
+        if (!shouldUseAnimationProxyMode()) return;
+        if (animation_onion_skin_depth) return;
+        if (animation_sync_raf) {
+            if (force) animation_sync_raf.mcmo_force = true;
+            return;
+        }
+        const task = { mcmo_force: !!force };
+        animation_sync_raf = task;
+        task.id = requestAnimationFrame(() => {
+            const run = animation_sync_raf;
+            animation_sync_raf = null;
+            if (!shouldUseAnimationProxyMode() || animation_onion_skin_depth) return;
+            syncAnimationSelectionHelper(!!(run && run.mcmo_force));
+            scheduleViewUpdate();
+        });
+    }
+
+    function installAnimationSyncPatch() {
+        if (animation_sync_patch) return;
+        if (typeof Animator === 'undefined' || !Animator) return;
+        const patch = {};
+        if (typeof Animator.preview === 'function') {
+            patch.previewOriginal = Animator.preview;
+            Animator.preview = function() {
+                const result = patch.previewOriginal.apply(this, arguments);
+                scheduleAnimationProxyVisualSync(true);
+                return result;
+            };
+        }
+        if (typeof Animator.showDefaultPose === 'function') {
+            patch.showDefaultPoseOriginal = Animator.showDefaultPose;
+            Animator.showDefaultPose = function() {
+                const result = patch.showDefaultPoseOriginal.apply(this, arguments);
+                scheduleAnimationProxyVisualSync(false);
+                return result;
+            };
+        }
+        if (typeof Animator.updateOnionSkin === 'function') {
+            patch.updateOnionSkinOriginal = Animator.updateOnionSkin;
+            Animator.updateOnionSkin = function() {
+                const useNativeOutlineSync = beginAnimationOnionSkinNativeOutlineSync();
+                try {
+                    return patch.updateOnionSkinOriginal.apply(this, arguments);
+                } finally {
+                    if (useNativeOutlineSync) endAnimationOnionSkinNativeOutlineSync();
+                    scheduleAnimationProxyVisualSync(true);
+                }
+            };
+        }
+        if (!patch.previewOriginal && !patch.showDefaultPoseOriginal && !patch.updateOnionSkinOriginal) return;
+        animation_sync_patch = patch;
+    }
+
+    function uninstallAnimationSyncPatch() {
+        if (!animation_sync_patch) return;
+        const patch = animation_sync_patch;
+        if (animation_onion_skin_depth) {
+            safe(() => {
+                animation_onion_skin_depth = 1;
+                endAnimationOnionSkinNativeOutlineSync();
+            });
+        }
+        safe(() => {
+            if (typeof Animator !== 'undefined' && Animator) {
+                if (patch.previewOriginal) Animator.preview = patch.previewOriginal;
+                if (patch.showDefaultPoseOriginal) Animator.showDefaultPose = patch.showDefaultPoseOriginal;
+                if (patch.updateOnionSkinOriginal) Animator.updateOnionSkin = patch.updateOnionSkinOriginal;
+            }
+        });
+        animation_sync_patch = null;
+        if (animation_sync_raf) {
+            cancelAnimationFrame(animation_sync_raf.id);
+            animation_sync_raf = null;
+        }
+        animation_onion_skin_depth = 0;
+        animation_onion_skin_mesh_stash = null;
+        animation_onion_skin_selection_stash = null;
     }
 
     function getSelectionPreviewMaterialIndex(material, materials, materialIndexByKey) {
@@ -985,7 +1262,6 @@
             mesh.userData.mcmo_animation_proxy = !!(chunk && chunk.animation_proxy);
             makeProxyMeshNonInteractive(mesh);
             freezeStaticProxyMatrix(mesh);
-            if (!mesh.userData.mcmo_animation_proxy) createLODBoxForMesh(mesh);
             mesh.userData.mcmo_optimized = true;
             mesh.userData.mcmo_chunk_id = chunk.id;
             mesh.userData.mcmo_build_mode = 'culled_faces';
@@ -1062,7 +1338,6 @@
             mesh.userData.mcmo_animation_proxy = !!(chunk && chunk.animation_proxy);
             makeProxyMeshNonInteractive(mesh);
             freezeStaticProxyMatrix(mesh);
-            if (!mesh.userData.mcmo_animation_proxy) createLODBoxForMesh(mesh);
             mesh.userData.mcmo_optimized = true;
             mesh.userData.mcmo_chunk_id = chunk.id;
             mesh.userData.mcmo_rendered_cubes = new Set(chunk.cubes);

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.0
+
+- Promoted the 1.3 beta line to a stable release.
+- Reorganized the settings dialog into recommended, editing, view/panel, and advanced diagnostic sections.
+- Added safer bounds for high-risk parameters such as UV display count, edit restore depth, navigation pixel ratio, and undo visual cache size.
+- Kept the stable default path: root chunks, culled faces, empty geometry plus detach, async proxy picking, UV panel performance mode, and undo visual cache.
+- Added clearer plugin description and documentation for install URL, status buttons, settings, known limits, and performance diagnostics.
+- Kept the latest render audit and lazy navigation LOD object behavior from the development build.
+
 ## 1.3Beta
 
 - UV panel optimization now follows MCMO optimized mode.

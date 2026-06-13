@@ -345,7 +345,15 @@
             state.settings.uv_panel_enabled_when_optimized = true;
         }
         state.settings.static_outliner_when_inactive = false;
-        state.settings.uv_panel_selected_cube_limit = Math.max(1, Number(state.settings.uv_panel_selected_cube_limit) || 5);
+        if (!['root', 'group', 'material'].includes(state.settings.chunk_mode)) state.settings.chunk_mode = 'root';
+        if (!['simple', 'culled_faces'].includes(state.settings.build_mode)) state.settings.build_mode = 'culled_faces';
+        if (!['smooth', 'compatible'].includes(state.settings.edit_operation_mode)) state.settings.edit_operation_mode = 'smooth';
+        state.settings.edit_restore_depth = Math.max(0, Math.min(4, Number(state.settings.edit_restore_depth) || 0));
+        state.settings.uv_panel_selected_cube_limit = Math.max(1, Math.min(16, Number(state.settings.uv_panel_selected_cube_limit) || 5));
+        state.settings.navigation_pixel_ratio_scale = Math.max(0.35, Math.min(1, Number(state.settings.navigation_pixel_ratio_scale) || 0.5));
+        state.settings.undo_render_cache_steps = Math.max(0, Math.min(5, Number(state.settings.undo_render_cache_steps) || 3));
+        state.settings.undo_render_cache_max_bytes = Math.max(67108864, Math.min(268435456, Number(state.settings.undo_render_cache_max_bytes) || 268435456));
+        state.settings.undo_render_cache_max_snapshot_bytes = Math.max(33554432, Math.min(134217728, Number(state.settings.undo_render_cache_max_snapshot_bytes) || 134217728));
         // 默认优先保留模型正常显示，使用 UI 静态化而不是降画质/隐藏模型来优化导航。
         if (state.settings.navigation_blank) state.settings.navigation_lod = true;
     }
@@ -393,8 +401,13 @@
         if (!precisionRuntimeBypass && shouldUseAsyncPick()) installAsyncPickClickHandler();
         else uninstallAsyncPickClickHandler();
 
-        if (animationProxyRuntime) installAnimationRaycastPatch();
-        else uninstallAnimationRaycastPatch();
+        if (animationProxyRuntime) {
+            installAnimationRaycastPatch();
+            installAnimationSyncPatch();
+        } else {
+            uninstallAnimationRaycastPatch();
+            uninstallAnimationSyncPatch();
+        }
 
         if (state.enabled && state.settings.precision_tool_raycast_optimization && !isNativePrecisionToolSelected()) installPrecisionToolRaycastPatch();
         else uninstallPrecisionToolRaycastPatch();

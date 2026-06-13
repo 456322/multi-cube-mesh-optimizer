@@ -24,6 +24,59 @@
         }
     }
 
+    function auditMCMORenderObjects(cubes) {
+        const scene = getPreviewScene();
+        const sourceCubes = cubes || collectCubes();
+        let attachedOriginals = 0;
+        let visibleOriginals = 0;
+        let hiddenOriginalsAttached = 0;
+        sourceCubes.forEach(cube => {
+            const mesh = cube && cube.mesh;
+            if (!mesh || !mesh.parent) return;
+            attachedOriginals++;
+            if (mesh.visible) visibleOriginals++;
+            if (state.hidden_cubes && state.hidden_cubes.has(cube)) hiddenOriginalsAttached++;
+        });
+
+        let sceneRenderables = 0;
+        let visibleRenderables = 0;
+        let mcmoBoxes = 0;
+        if (scene && typeof scene.traverse === 'function') {
+            scene.traverse(obj => {
+                if (!obj) return;
+                if (obj.userData && obj.userData.mcmo_box) mcmoBoxes++;
+                if (!obj.geometry || !obj.material) return;
+                sceneRenderables++;
+                if (obj.visible !== false) visibleRenderables++;
+            });
+        }
+
+        const proxyMeshes = state.optimized_meshes ? state.optimized_meshes.length : 0;
+        const audit = {
+            cubes: sourceCubes.length,
+            chunks: state.chunks ? state.chunks.size : 0,
+            proxyMeshes,
+            attachedOriginals,
+            visibleOriginals,
+            hiddenOriginalsAttached,
+            sceneRenderables,
+            visibleRenderables,
+            lodBoxes: mcmoBoxes,
+            chunkMode: state.settings.chunk_mode,
+            buildMode: state.settings.build_mode,
+            hideMode: state.settings.hide_mode,
+            viewMode: getCurrentViewMode()
+        };
+        const highProxyMeshCount = proxyMeshes > Math.max(64, Math.max(1, audit.chunks) * 16);
+        if (state.settings.log_debug || hiddenOriginalsAttached || highProxyMeshCount || (proxyMeshes && mcmoBoxes > proxyMeshes * 0.25)) {
+            console.log('[MCMO] render audit', audit);
+        }
+        if (hiddenOriginalsAttached) {
+            console.warn('[MCMO] hidden cube meshes are still attached to the scene', audit);
+        }
+        return audit;
+    }
+
     function getMCMOProjectKey(project) {
         return safe(() => {
             project = project || (typeof Project !== 'undefined' && Project);
@@ -500,6 +553,7 @@
         refreshVisibilityStateCache(cubes);
         prewarmOptimizedMeshes();
         refreshMCMOUVStaticPanelAfterOptimize();
+        const render_audit = auditMCMORenderObjects(cubes);
 
         if (!silent) {
             quick(`已优化 ${cubes.length} 个 Cube，${chunks.size} 个 Chunk，${mesh_count} 个 Mesh，用时 ${state.last_build_time}ms，模式 ${state.settings.build_mode}，隐藏 ${state.settings.hide_mode}`);
@@ -508,7 +562,7 @@
         captureMCMORuntime(null);
         captureUndoRenderPostSnapshot('full_rebuild');
         finishMCMOProgress(`Done ${mesh_count} mesh`, true);
-        log('optimize done', { cubes: cubes.length, chunks: chunks.size, meshes: mesh_count, time: state.last_build_time, build_mode: state.settings.build_mode });
+        log('optimize done', { cubes: cubes.length, chunks: chunks.size, meshes: mesh_count, time: state.last_build_time, build_mode: state.settings.build_mode, render: render_audit });
     }
 
     function restoreModel(silent) {
@@ -594,6 +648,7 @@
         uninstallCubeHighlightPatch();
         uninstallRaycasterPatch();
         uninstallAnimationRaycastPatch();
+        uninstallAnimationSyncPatch();
         disposeOptimizedMeshes();
         restoreAllCubes();
         state.chunks.clear();
@@ -1117,7 +1172,6 @@
         nextChunks.forEach(chunk => {
             chunk.meshes.forEach(mesh => {
                 attachChunkMesh(chunk, mesh, scene);
-                if (mesh && mesh.userData && !mesh.userData.mcmo_animation_proxy) createLODBoxForMesh(mesh);
             });
             hideCubes(chunk.cubes);
             chunk.cubes.forEach(clearCubeHighlightResidue);
@@ -1924,10 +1978,26 @@
             value,
             description
         });
+        const info = text => ({
+            type: 'info',
+            text,
+            full_width: true
+        });
+        const number = (label, value, min, max, step, description, condition) => ({
+            label,
+            type: 'number',
+            value,
+            min,
+            max,
+            step,
+            description,
+            condition
+        });
         new Dialog({
-            id: 'mcmo_settings_dialog_v05',
+            id: 'mcmo_settings_dialog_v13',
             title: '多 Cube Mesh 优化器设置',
             form: {
+                _basic_info: info('**推荐配置** 适合大多数 Cube 数量较多的模型。正式版默认优先保证查看与编辑稳定，必要时再打开高级项。'),
                 build_mode: {
                     label: '合并方式',
                     type: 'select',
@@ -1948,9 +2018,9 @@
                         group: '编辑优先'
                     }
                 },
-                include_hidden_cubes: toggle('合并隐藏 Cube', state.settings.include_hidden_cubes, '开启后隐藏的 Cube 也会进入优化代理。'),
                 animation_proxy_enabled: toggle('动画模式代理', state.settings.animation_proxy_enabled, '在动画模式下让优化代理跟随骨骼。'),
-                _: '_',
+                include_hidden_cubes: toggle('合并隐藏 Cube', state.settings.include_hidden_cubes, '开启后隐藏的 Cube 也会进入优化代理。通常保持关闭。'),
+                _edit_info: info('**编辑与选择** 这些选项决定点击代理 Cube 后如何恢复原生 Cube，以及编辑结束后是否主动重建代理。'),
                 edit_operation_mode: {
                     label: '编辑操作模式',
                     type: 'select',
@@ -1961,33 +2031,31 @@
                         compatible: '兼容优先'
                     }
                 },
-                edit_restore_depth: { label: '编辑恢复层级', type: 'number', value: state.settings.edit_restore_depth, min: 0, max: 8, description: '0 只恢复当前组；数值越大，编辑时恢复的父级越多。' },
+                edit_restore_depth: number('编辑恢复层级', state.settings.edit_restore_depth, 0, 4, 1, '0 只恢复目标 Cube；数值越大，编辑时恢复的父级越多，性能开销也越高。'),
                 async_pick_enabled: toggle('点击代理恢复 Cube', state.settings.async_pick_enabled, '点击优化代理后恢复对应原生 Cube，便于继续编辑。'),
-                show_selection_prompt: toggle('显示选中提示', state.settings.show_selection_prompt, '选中代理 Cube 后显示“已恢复，可编辑”的提示。'),
                 auto_restore_group_on_select: toggle('选中时自动恢复', state.settings.auto_restore_group_on_select, '选中隐藏 Cube 后自动恢复最小可编辑范围。'),
                 auto_rebuild_restored_group_after_edit: toggle('编辑后自动重建', state.settings.auto_rebuild_restored_group_after_edit, '编辑结束后自动重建已恢复的 Chunk。超大模型建议关闭。'),
+                show_selection_prompt: toggle('显示选中提示', state.settings.show_selection_prompt, '选中代理 Cube 后显示“已恢复，可编辑”的提示。'),
                 precision_tool_raycast_optimization: toggle('精确工具拾取优化', state.settings.precision_tool_raycast_optimization, '优化刀具、顶点捕捉等精确工具的拾取范围。'),
-                _navigation: '_',
+                _view_info: info('**视图与面板** 这些选项主要影响拖动视角、大纲刷新和 UV 面板显示。遇到 UV 或大纲卡顿时优先调整这里。'),
+                uv_panel_enabled_when_optimized: toggle('启用原生 UV 面板', state.settings.uv_panel_enabled_when_optimized, '开启后 UV 面板完全按 Blockbench 原生逻辑显示；关闭时使用 MCMO 性能模式。'),
+                uv_panel_selected_cube_limit: number('UV 性能模式显示数量', state.settings.uv_panel_selected_cube_limit, 1, 16, 1, 'UV 性能模式下最多显示多少个已选 Cube 的 UV。大量选择时建议保持 5。'),
                 navigation_render_selected_only: toggle('导航只渲染当前预览', state.settings.navigation_render_selected_only, '旋转或平移视角时减少参与渲染的预览对象。'),
                 hide_selection_helpers_during_navigation: toggle('导航隐藏选择辅助', state.settings.hide_selection_helpers_during_navigation, '移动视角时临时隐藏选框和辅助显示。'),
                 hide_outliner_during_navigation: toggle('导航冻结大纲', state.settings.hide_outliner_during_navigation, '移动视角时暂停大纲和集合刷新。'),
-                uv_panel_enabled_when_optimized: toggle('启用 UV 面板', state.settings.uv_panel_enabled_when_optimized, '开启后 UV 面板完全按原生逻辑显示；关闭时只显示前几个选中 Cube 的 UV。'),
-                uv_panel_selected_cube_limit: { label: 'UV 显示选中数量', type: 'number', value: state.settings.uv_panel_selected_cube_limit, min: 1, max: 32, step: 1, description: 'UV 面板未启用时，最多显示多少个已选 Cube 的 UV。' },
                 hide_preview_overlays_during_navigation: toggle('导航隐藏预览覆层', state.settings.hide_preview_overlays_during_navigation, '移动视角时隐藏 Orbit Gizmo 等预览层覆盖物。'),
+                _advanced_info: info('**高级与诊断** 下面的选项通常不需要调整。只有在显卡压力、窗口拖动卡顿或需要分析用户问题时再打开。'),
                 navigation_reduce_pixel_ratio: toggle('导航降低分辨率', state.settings.navigation_reduce_pixel_ratio, '移动视角时降低渲染分辨率，换取更高帧率。'),
-                navigation_pixel_ratio_scale: {
-                    label: '导航分辨率倍率',
-                    type: 'number',
-                    value: state.settings.navigation_pixel_ratio_scale,
-                    min: 0.25,
-                    max: 1,
-                    step: 0.05,
-                    condition: form => !!form.navigation_reduce_pixel_ratio
-                }
+                navigation_pixel_ratio_scale: number('导航分辨率倍率', state.settings.navigation_pixel_ratio_scale, 0.35, 1, 0.05, '开启“导航降低分辨率”后生效。数值越低越流畅，但画面越糊。', form => !!form.navigation_reduce_pixel_ratio),
+                undo_render_cache_enabled: toggle('撤销重做视觉缓存', state.settings.undo_render_cache_enabled, '保留最近几步代理 Mesh 快照，降低撤销重做后重新合并的概率。'),
+                undo_render_cache_steps: number('视觉缓存步数', state.settings.undo_render_cache_steps, 0, 5, 1, '缓存更多步骤会增加内存占用。正式版建议 3 步以内。', form => !!form.undo_render_cache_enabled),
+                log_debug: toggle('输出诊断日志', state.settings.log_debug, '在控制台输出优化统计、渲染对象审计和调试信息。反馈性能问题时建议临时开启。')
             },
             onConfirm(form) {
                 const prevUVPanelEnabled = state.settings.uv_panel_enabled_when_optimized;
-                Object.assign(state.settings, form);
+                Object.keys(form || {}).forEach(key => {
+                    if (key in state.settings) state.settings[key] = form[key];
+                });
                 resetDragAutofit();
                 applyCompatibilitySafeSettings();
                 if (prevUVPanelEnabled !== state.settings.uv_panel_enabled_when_optimized) applyMCMOPanelOptimizationToggle('uv_panel_enabled_when_optimized');

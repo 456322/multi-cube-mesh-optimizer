@@ -6,17 +6,17 @@
     'use strict';
 
     /**
-     * Multi Cube Mesh Optimizer v1.3Beta
+     * Multi Cube Mesh Optimizer v1.3.0
      *
      * 本版本重点：
-     * 1. 固化已验证有效的鼠标移动优化：未按键移动阻止 hover，拖动时按帧合成 move
-     * 2. 清理大量测试用配置项，只保留常用配置
-     * 3. 新增初版编辑模式：按 Group Chunk 恢复当前选择所在组，编辑后可重建已恢复组
-     * 4. 默认使用 empty_geometry + detach，避免原 Cube Mesh 留在 three.js 场景树中
+     * 1. 固化大模型查看态代理渲染：Cube 合并、内部面剔除、原生 mesh 脱离场景树
+     * 2. 整理正式版设置项：常用配置优先，诊断与实验项收拢到高级区域
+     * 3. 加强编辑、撤销重做、可见性切换和 Blockbench 4.12 工具切换同步
+     * 4. 保留 UV 面板性能模式，并允许用户一键恢复原生 UV 面板
      */
 
     const PLUGIN_ID = 'multi_cube_mesh_optimizer';
-    const VERSION = '1.3Beta';
+    const VERSION = '1.3.0';
 
     let actions = [];
     let listeners = [];
@@ -31,6 +31,11 @@
     let animation_navigation_pointer_down_button = -1;
     let animation_navigation_active = false;
     let animation_proxy_mode_timer = null;
+    let animation_sync_patch = null;
+    let animation_sync_raf = null;
+    let animation_onion_skin_depth = 0;
+    let animation_onion_skin_mesh_stash = null;
+    let animation_onion_skin_selection_stash = null;
     let precision_tool_raycast_patch = null;
     let native_precision_navigation_raycast_patch = null;
     let cube_highlight_patch = null;
@@ -779,7 +784,15 @@
             state.settings.uv_panel_enabled_when_optimized = true;
         }
         state.settings.static_outliner_when_inactive = false;
-        state.settings.uv_panel_selected_cube_limit = Math.max(1, Number(state.settings.uv_panel_selected_cube_limit) || 5);
+        if (!['root', 'group', 'material'].includes(state.settings.chunk_mode)) state.settings.chunk_mode = 'root';
+        if (!['simple', 'culled_faces'].includes(state.settings.build_mode)) state.settings.build_mode = 'culled_faces';
+        if (!['smooth', 'compatible'].includes(state.settings.edit_operation_mode)) state.settings.edit_operation_mode = 'smooth';
+        state.settings.edit_restore_depth = Math.max(0, Math.min(4, Number(state.settings.edit_restore_depth) || 0));
+        state.settings.uv_panel_selected_cube_limit = Math.max(1, Math.min(16, Number(state.settings.uv_panel_selected_cube_limit) || 5));
+        state.settings.navigation_pixel_ratio_scale = Math.max(0.35, Math.min(1, Number(state.settings.navigation_pixel_ratio_scale) || 0.5));
+        state.settings.undo_render_cache_steps = Math.max(0, Math.min(5, Number(state.settings.undo_render_cache_steps) || 3));
+        state.settings.undo_render_cache_max_bytes = Math.max(67108864, Math.min(268435456, Number(state.settings.undo_render_cache_max_bytes) || 268435456));
+        state.settings.undo_render_cache_max_snapshot_bytes = Math.max(33554432, Math.min(134217728, Number(state.settings.undo_render_cache_max_snapshot_bytes) || 134217728));
         // 默认优先保留模型正常显示，使用 UI 静态化而不是降画质/隐藏模型来优化导航。
         if (state.settings.navigation_blank) state.settings.navigation_lod = true;
     }
@@ -827,8 +840,13 @@
         if (!precisionRuntimeBypass && shouldUseAsyncPick()) installAsyncPickClickHandler();
         else uninstallAsyncPickClickHandler();
 
-        if (animationProxyRuntime) installAnimationRaycastPatch();
-        else uninstallAnimationRaycastPatch();
+        if (animationProxyRuntime) {
+            installAnimationRaycastPatch();
+            installAnimationSyncPatch();
+        } else {
+            uninstallAnimationRaycastPatch();
+            uninstallAnimationSyncPatch();
+        }
 
         if (state.enabled && state.settings.precision_tool_raycast_optimization && !isNativePrecisionToolSelected()) installPrecisionToolRaycastPatch();
         else uninstallPrecisionToolRaycastPatch();
@@ -5815,6 +5833,7 @@
         navigation_lod_active = active;
         state.optimized_meshes.forEach(mesh => {
             if (!mesh) return;
+            if (active && !mesh.userData.mcmo_box) createLODBoxForMesh(mesh);
             mesh.userData.mcmo_full_visible = !active;
             mesh.visible = !active;
             if (mesh.userData.mcmo_box) mesh.userData.mcmo_box.visible = active && !state.settings.navigation_blank;
@@ -5838,6 +5857,7 @@
     function createLODBoxForMesh(mesh) {
         const THREE = getTHREE();
         const scene = getPreviewScene();
+        if (!state.settings.navigation_lod) return;
         if (!THREE || !scene || !mesh || !mesh.geometry || mesh.userData.mcmo_box) return;
         mesh.geometry.computeBoundingBox();
         const bb = mesh.geometry.boundingBox;
@@ -10600,7 +10620,7 @@
         return cubes;
     }
 
-    function getAnimationSelectionSignature(target, cubes) {
+    function getAnimationSelectionSignature(target, cubes, includeCubeMatrices) {
         const mesh = target && target.mesh;
         const parts = [
             target && (target.uuid || target.name || target.type) || '',
@@ -10624,6 +10644,23 @@
                 );
             }
         }
+        if (includeCubeMatrices) cubes.forEach(cube => safe(() => {
+            const cubeMesh = cube && cube.mesh;
+            if (!cubeMesh) return;
+            const matrixWorld = updateCubeMeshWorldMatrix(cube);
+            const elements = matrixWorld && matrixWorld.elements;
+            parts.push(cube.uuid || cube.name || '');
+            if (elements && elements.length) {
+                parts.push(Array.from(elements).map(qn).join(','));
+            } else {
+                const p = cubeMesh.position, r = cubeMesh.rotation, s = cubeMesh.scale;
+                parts.push(
+                    p && [p.x, p.y, p.z].map(qn).join(',') || '',
+                    r && [r.x, r.y, r.z].map(qn).join(',') || '',
+                    s && [s.x, s.y, s.z].map(qn).join(',') || ''
+                );
+            }
+        }));
         return parts.join('|');
     }
 
@@ -10703,7 +10740,7 @@
             disposeAnimationSelectionHelper();
             return;
         }
-        const signature = getAnimationSelectionSignature(target, cubes);
+        const signature = getAnimationSelectionSignature(target, cubes, !!force);
         if (!force && mcmo_animation_selection_target === target && mcmo_animation_selection_signature === signature) return;
 
         const positions = [];
@@ -10734,6 +10771,266 @@
         if (helper.lines.updateMatrixWorld) helper.lines.updateMatrixWorld(true);
         mcmo_animation_selection_target = target;
         mcmo_animation_selection_signature = signature;
+    }
+
+    function addAnimationOnionSkinTargetCubes(target, out) {
+        if (!target || !out) return;
+        getAnimationTargetCubes(target).forEach(cube => {
+            if (cube && cube.mesh) out.add(cube);
+        });
+    }
+
+    function getAnimationOnionSkinTargetCubes() {
+        const result = new Set();
+        safe(() => {
+            if (typeof Group !== 'undefined' && Array.isArray(Group.multi_selected)) {
+                Group.multi_selected.forEach(group => addAnimationOnionSkinTargetCubes(group, result));
+            }
+            if (typeof Outliner !== 'undefined' && Array.isArray(Outliner.selected)) {
+                Outliner.selected.forEach(node => {
+                    if (!node) return;
+                    if (node.constructor && node.constructor.animator) addAnimationOnionSkinTargetCubes(node, result);
+                    else if ((typeof Cube !== 'undefined' && node instanceof Cube) || node.type === 'cube') result.add(node);
+                });
+            }
+            if (typeof Cube !== 'undefined' && Array.isArray(Cube.selected)) {
+                Cube.selected.forEach(cube => { if (cube && cube.mesh) result.add(cube); });
+            }
+            const selectedAnimator = typeof Timeline !== 'undefined' && Timeline && Timeline.selected_animator;
+            if (selectedAnimator) {
+                const node = (typeof selectedAnimator.getGroup === 'function' && selectedAnimator.getGroup())
+                    || (typeof selectedAnimator.getElement === 'function' && selectedAnimator.getElement())
+                    || selectedAnimator.group
+                    || selectedAnimator.element
+                    || null;
+                addAnimationOnionSkinTargetCubes(node, result);
+            }
+            if (typeof Animation !== 'undefined' && Animation.selected && Animation.selected.animators) {
+                Object.keys(Animation.selected.animators).forEach(key => {
+                    const animator = Animation.selected.animators[key];
+                    if (!animator || !animator.selected) return;
+                    const node = (typeof animator.getGroup === 'function' && animator.getGroup())
+                        || (typeof animator.getElement === 'function' && animator.getElement())
+                        || animator.group
+                        || animator.element
+                        || null;
+                    addAnimationOnionSkinTargetCubes(node, result);
+                });
+            }
+        });
+        if (result.size) {
+            return Array.from(result).filter(cube => cube && cube.mesh && isCubeEffectivelyVisible(cube));
+        }
+        const target = getAnimationSelectionTarget();
+        const cubes = target ? getAnimationTargetCubes(target) : [];
+        if (cubes.length) return cubes.filter(cube => cube && cube.mesh && isCubeEffectivelyVisible(cube));
+        return safe(() => {
+            if (typeof Cube === 'undefined' || !Array.isArray(Cube.all)) return [];
+            return Cube.all.filter(cube => cube && cube.mesh && cube.selected && isCubeEffectivelyVisible(cube));
+        }, []);
+    }
+
+    function isAnimationOnionSkinSelective() {
+        return !!safe(() => {
+            const item = typeof BarItems !== 'undefined' && BarItems.animation_onion_skin;
+            const options = item && item.tool_config && item.tool_config.options;
+            return options && options.selective;
+        }, false);
+    }
+
+    function isAnimationOnionSkinEnabled() {
+        return !!safe(() => {
+            const item = typeof BarItems !== 'undefined' && BarItems.animation_onion_skin;
+            return item && item.value;
+        }, false);
+    }
+
+    function beginAnimationOnionSkinNativeOutlineSync() {
+        if (!shouldUseAnimationProxyMode()) return false;
+        if (!isAnimationOnionSkinEnabled()) return false;
+        animation_onion_skin_depth++;
+        if (animation_onion_skin_depth > 1) return true;
+
+        const selective = isAnimationOnionSkinSelective();
+        const targetCubes = new Set(getAnimationOnionSkinTargetCubes());
+        animation_onion_skin_mesh_stash = [];
+        animation_onion_skin_selection_stash = [];
+
+        safe(() => {
+            if (selective) {
+                collectCubes().forEach(cube => {
+                    if (!cube || !cube.mesh || !isCubeEffectivelyVisible(cube)) return;
+                    animation_onion_skin_selection_stash.push({ cube, selected: !!cube.selected });
+                    cube.selected = targetCubes.has(cube);
+                });
+            }
+
+            const source = selective
+                ? Array.from(targetCubes)
+                : (state.hidden_cubes && state.hidden_cubes.size ? Array.from(state.hidden_cubes) : collectCubes());
+            source.forEach(cube => {
+                if (!cube || !cube.mesh || !isCubeEffectivelyVisible(cube)) return;
+                const rs = render_state_map.get(cube);
+                if (!rs || !rs.parent) return;
+                const mesh = cube.mesh;
+                animation_onion_skin_mesh_stash.push({
+                    cube,
+                    mesh,
+                    parent: mesh.parent || null,
+                    visible: mesh.visible,
+                    geometry: mesh.geometry,
+                    material: mesh.material,
+                    raycast: mesh.raycast,
+                    outlineVisible: mesh.outline ? mesh.outline.visible : undefined,
+                    userData: mesh.userData ? {
+                        mcmo_original_cube_detached: mesh.userData.mcmo_original_cube_detached,
+                        ignore_raycast: mesh.userData.ignore_raycast,
+                        no_raycast: mesh.userData.no_raycast
+                    } : null
+                });
+                if (rs.geometry && mesh.geometry !== rs.geometry) mesh.geometry = rs.geometry;
+                if (rs.drawRange && mesh.geometry && mesh.geometry.setDrawRange) {
+                    mesh.geometry.setDrawRange(rs.drawRange.start, rs.drawRange.count);
+                }
+                if (mesh.material !== rs.material) mesh.material = rs.material;
+                mesh.visible = true;
+                if (mesh.userData) {
+                    delete mesh.userData.mcmo_original_cube_detached;
+                    delete mesh.userData.ignore_raycast;
+                    delete mesh.userData.no_raycast;
+                }
+                if (mesh.parent !== rs.parent && rs.parent.add) rs.parent.add(mesh);
+                updateCubeMeshWorldMatrix(cube);
+                if (mesh.outline) {
+                    mesh.outline.visible = true;
+                    if (mesh.outline.updateMatrixWorld) mesh.outline.updateMatrixWorld(true);
+                }
+            });
+        });
+        return true;
+    }
+
+    function endAnimationOnionSkinNativeOutlineSync() {
+        if (!animation_onion_skin_depth) return;
+        animation_onion_skin_depth--;
+        if (animation_onion_skin_depth > 0) return;
+
+        const meshStash = animation_onion_skin_mesh_stash || [];
+        const selectionStash = animation_onion_skin_selection_stash || [];
+        animation_onion_skin_mesh_stash = null;
+        animation_onion_skin_selection_stash = null;
+
+        selectionStash.forEach(item => safe(() => {
+            if (item && item.cube) item.cube.selected = item.selected;
+        }));
+
+        meshStash.forEach(item => safe(() => {
+            if (!item || !item.cube || !item.mesh) return;
+            const cube = item.cube;
+            const mesh = item.mesh;
+            const rs = render_state_map.get(cube);
+            if (rs && rs.geometry && mesh.geometry !== rs.geometry) mesh.geometry = rs.geometry;
+            if (rs && rs.drawRange && mesh.geometry && mesh.geometry.setDrawRange) {
+                mesh.geometry.setDrawRange(rs.drawRange.start, rs.drawRange.count);
+            }
+            if (rs && mesh.material !== rs.material) mesh.material = rs.material;
+            mesh.raycast = item.raycast;
+            if (mesh.userData && item.userData) {
+                ['mcmo_original_cube_detached', 'ignore_raycast', 'no_raycast'].forEach(key => {
+                    if (item.userData[key] === undefined) delete mesh.userData[key];
+                    else mesh.userData[key] = item.userData[key];
+                });
+            }
+            if (mesh.outline && item.outlineVisible !== undefined) mesh.outline.visible = item.outlineVisible;
+            const hidden = state.hidden_cubes && state.hidden_cubes.has(cube);
+            const restored = mcmo_restored_cubes && mcmo_restored_cubes.has(cube);
+            if (hidden && !restored) {
+                hideCube(cube);
+            } else {
+                mesh.visible = item.visible;
+                if (item.parent && mesh.parent !== item.parent && item.parent.add) item.parent.add(mesh);
+            }
+        }));
+    }
+
+    function scheduleAnimationProxyVisualSync(force) {
+        if (!shouldUseAnimationProxyMode()) return;
+        if (animation_onion_skin_depth) return;
+        if (animation_sync_raf) {
+            if (force) animation_sync_raf.mcmo_force = true;
+            return;
+        }
+        const task = { mcmo_force: !!force };
+        animation_sync_raf = task;
+        task.id = requestAnimationFrame(() => {
+            const run = animation_sync_raf;
+            animation_sync_raf = null;
+            if (!shouldUseAnimationProxyMode() || animation_onion_skin_depth) return;
+            syncAnimationSelectionHelper(!!(run && run.mcmo_force));
+            scheduleViewUpdate();
+        });
+    }
+
+    function installAnimationSyncPatch() {
+        if (animation_sync_patch) return;
+        if (typeof Animator === 'undefined' || !Animator) return;
+        const patch = {};
+        if (typeof Animator.preview === 'function') {
+            patch.previewOriginal = Animator.preview;
+            Animator.preview = function() {
+                const result = patch.previewOriginal.apply(this, arguments);
+                scheduleAnimationProxyVisualSync(true);
+                return result;
+            };
+        }
+        if (typeof Animator.showDefaultPose === 'function') {
+            patch.showDefaultPoseOriginal = Animator.showDefaultPose;
+            Animator.showDefaultPose = function() {
+                const result = patch.showDefaultPoseOriginal.apply(this, arguments);
+                scheduleAnimationProxyVisualSync(false);
+                return result;
+            };
+        }
+        if (typeof Animator.updateOnionSkin === 'function') {
+            patch.updateOnionSkinOriginal = Animator.updateOnionSkin;
+            Animator.updateOnionSkin = function() {
+                const useNativeOutlineSync = beginAnimationOnionSkinNativeOutlineSync();
+                try {
+                    return patch.updateOnionSkinOriginal.apply(this, arguments);
+                } finally {
+                    if (useNativeOutlineSync) endAnimationOnionSkinNativeOutlineSync();
+                    scheduleAnimationProxyVisualSync(true);
+                }
+            };
+        }
+        if (!patch.previewOriginal && !patch.showDefaultPoseOriginal && !patch.updateOnionSkinOriginal) return;
+        animation_sync_patch = patch;
+    }
+
+    function uninstallAnimationSyncPatch() {
+        if (!animation_sync_patch) return;
+        const patch = animation_sync_patch;
+        if (animation_onion_skin_depth) {
+            safe(() => {
+                animation_onion_skin_depth = 1;
+                endAnimationOnionSkinNativeOutlineSync();
+            });
+        }
+        safe(() => {
+            if (typeof Animator !== 'undefined' && Animator) {
+                if (patch.previewOriginal) Animator.preview = patch.previewOriginal;
+                if (patch.showDefaultPoseOriginal) Animator.showDefaultPose = patch.showDefaultPoseOriginal;
+                if (patch.updateOnionSkinOriginal) Animator.updateOnionSkin = patch.updateOnionSkinOriginal;
+            }
+        });
+        animation_sync_patch = null;
+        if (animation_sync_raf) {
+            cancelAnimationFrame(animation_sync_raf.id);
+            animation_sync_raf = null;
+        }
+        animation_onion_skin_depth = 0;
+        animation_onion_skin_mesh_stash = null;
+        animation_onion_skin_selection_stash = null;
     }
 
     function getSelectionPreviewMaterialIndex(material, materials, materialIndexByKey) {
@@ -11387,7 +11684,6 @@
             mesh.userData.mcmo_animation_proxy = !!(chunk && chunk.animation_proxy);
             makeProxyMeshNonInteractive(mesh);
             freezeStaticProxyMatrix(mesh);
-            if (!mesh.userData.mcmo_animation_proxy) createLODBoxForMesh(mesh);
             mesh.userData.mcmo_optimized = true;
             mesh.userData.mcmo_chunk_id = chunk.id;
             mesh.userData.mcmo_build_mode = 'culled_faces';
@@ -11464,7 +11760,6 @@
             mesh.userData.mcmo_animation_proxy = !!(chunk && chunk.animation_proxy);
             makeProxyMeshNonInteractive(mesh);
             freezeStaticProxyMatrix(mesh);
-            if (!mesh.userData.mcmo_animation_proxy) createLODBoxForMesh(mesh);
             mesh.userData.mcmo_optimized = true;
             mesh.userData.mcmo_chunk_id = chunk.id;
             mesh.userData.mcmo_rendered_cubes = new Set(chunk.cubes);
@@ -11499,6 +11794,59 @@
         } else if (scene) {
             scene.add(mesh);
         }
+    }
+
+    function auditMCMORenderObjects(cubes) {
+        const scene = getPreviewScene();
+        const sourceCubes = cubes || collectCubes();
+        let attachedOriginals = 0;
+        let visibleOriginals = 0;
+        let hiddenOriginalsAttached = 0;
+        sourceCubes.forEach(cube => {
+            const mesh = cube && cube.mesh;
+            if (!mesh || !mesh.parent) return;
+            attachedOriginals++;
+            if (mesh.visible) visibleOriginals++;
+            if (state.hidden_cubes && state.hidden_cubes.has(cube)) hiddenOriginalsAttached++;
+        });
+
+        let sceneRenderables = 0;
+        let visibleRenderables = 0;
+        let mcmoBoxes = 0;
+        if (scene && typeof scene.traverse === 'function') {
+            scene.traverse(obj => {
+                if (!obj) return;
+                if (obj.userData && obj.userData.mcmo_box) mcmoBoxes++;
+                if (!obj.geometry || !obj.material) return;
+                sceneRenderables++;
+                if (obj.visible !== false) visibleRenderables++;
+            });
+        }
+
+        const proxyMeshes = state.optimized_meshes ? state.optimized_meshes.length : 0;
+        const audit = {
+            cubes: sourceCubes.length,
+            chunks: state.chunks ? state.chunks.size : 0,
+            proxyMeshes,
+            attachedOriginals,
+            visibleOriginals,
+            hiddenOriginalsAttached,
+            sceneRenderables,
+            visibleRenderables,
+            lodBoxes: mcmoBoxes,
+            chunkMode: state.settings.chunk_mode,
+            buildMode: state.settings.build_mode,
+            hideMode: state.settings.hide_mode,
+            viewMode: getCurrentViewMode()
+        };
+        const highProxyMeshCount = proxyMeshes > Math.max(64, Math.max(1, audit.chunks) * 16);
+        if (state.settings.log_debug || hiddenOriginalsAttached || highProxyMeshCount || (proxyMeshes && mcmoBoxes > proxyMeshes * 0.25)) {
+            console.log('[MCMO] render audit', audit);
+        }
+        if (hiddenOriginalsAttached) {
+            console.warn('[MCMO] hidden cube meshes are still attached to the scene', audit);
+        }
+        return audit;
     }
 
     function getMCMOProjectKey(project) {
@@ -11977,6 +12325,7 @@
         refreshVisibilityStateCache(cubes);
         prewarmOptimizedMeshes();
         refreshMCMOUVStaticPanelAfterOptimize();
+        const render_audit = auditMCMORenderObjects(cubes);
 
         if (!silent) {
             quick(`已优化 ${cubes.length} 个 Cube，${chunks.size} 个 Chunk，${mesh_count} 个 Mesh，用时 ${state.last_build_time}ms，模式 ${state.settings.build_mode}，隐藏 ${state.settings.hide_mode}`);
@@ -11985,7 +12334,7 @@
         captureMCMORuntime(null);
         captureUndoRenderPostSnapshot('full_rebuild');
         finishMCMOProgress(`Done ${mesh_count} mesh`, true);
-        log('optimize done', { cubes: cubes.length, chunks: chunks.size, meshes: mesh_count, time: state.last_build_time, build_mode: state.settings.build_mode });
+        log('optimize done', { cubes: cubes.length, chunks: chunks.size, meshes: mesh_count, time: state.last_build_time, build_mode: state.settings.build_mode, render: render_audit });
     }
 
     function restoreModel(silent) {
@@ -12071,6 +12420,7 @@
         uninstallCubeHighlightPatch();
         uninstallRaycasterPatch();
         uninstallAnimationRaycastPatch();
+        uninstallAnimationSyncPatch();
         disposeOptimizedMeshes();
         restoreAllCubes();
         state.chunks.clear();
@@ -12594,7 +12944,6 @@
         nextChunks.forEach(chunk => {
             chunk.meshes.forEach(mesh => {
                 attachChunkMesh(chunk, mesh, scene);
-                if (mesh && mesh.userData && !mesh.userData.mcmo_animation_proxy) createLODBoxForMesh(mesh);
             });
             hideCubes(chunk.cubes);
             chunk.cubes.forEach(clearCubeHighlightResidue);
@@ -13401,10 +13750,26 @@
             value,
             description
         });
+        const info = text => ({
+            type: 'info',
+            text,
+            full_width: true
+        });
+        const number = (label, value, min, max, step, description, condition) => ({
+            label,
+            type: 'number',
+            value,
+            min,
+            max,
+            step,
+            description,
+            condition
+        });
         new Dialog({
-            id: 'mcmo_settings_dialog_v05',
+            id: 'mcmo_settings_dialog_v13',
             title: '多 Cube Mesh 优化器设置',
             form: {
+                _basic_info: info('**推荐配置** 适合大多数 Cube 数量较多的模型。正式版默认优先保证查看与编辑稳定，必要时再打开高级项。'),
                 build_mode: {
                     label: '合并方式',
                     type: 'select',
@@ -13425,9 +13790,9 @@
                         group: '编辑优先'
                     }
                 },
-                include_hidden_cubes: toggle('合并隐藏 Cube', state.settings.include_hidden_cubes, '开启后隐藏的 Cube 也会进入优化代理。'),
                 animation_proxy_enabled: toggle('动画模式代理', state.settings.animation_proxy_enabled, '在动画模式下让优化代理跟随骨骼。'),
-                _: '_',
+                include_hidden_cubes: toggle('合并隐藏 Cube', state.settings.include_hidden_cubes, '开启后隐藏的 Cube 也会进入优化代理。通常保持关闭。'),
+                _edit_info: info('**编辑与选择** 这些选项决定点击代理 Cube 后如何恢复原生 Cube，以及编辑结束后是否主动重建代理。'),
                 edit_operation_mode: {
                     label: '编辑操作模式',
                     type: 'select',
@@ -13438,33 +13803,31 @@
                         compatible: '兼容优先'
                     }
                 },
-                edit_restore_depth: { label: '编辑恢复层级', type: 'number', value: state.settings.edit_restore_depth, min: 0, max: 8, description: '0 只恢复当前组；数值越大，编辑时恢复的父级越多。' },
+                edit_restore_depth: number('编辑恢复层级', state.settings.edit_restore_depth, 0, 4, 1, '0 只恢复目标 Cube；数值越大，编辑时恢复的父级越多，性能开销也越高。'),
                 async_pick_enabled: toggle('点击代理恢复 Cube', state.settings.async_pick_enabled, '点击优化代理后恢复对应原生 Cube，便于继续编辑。'),
-                show_selection_prompt: toggle('显示选中提示', state.settings.show_selection_prompt, '选中代理 Cube 后显示“已恢复，可编辑”的提示。'),
                 auto_restore_group_on_select: toggle('选中时自动恢复', state.settings.auto_restore_group_on_select, '选中隐藏 Cube 后自动恢复最小可编辑范围。'),
                 auto_rebuild_restored_group_after_edit: toggle('编辑后自动重建', state.settings.auto_rebuild_restored_group_after_edit, '编辑结束后自动重建已恢复的 Chunk。超大模型建议关闭。'),
+                show_selection_prompt: toggle('显示选中提示', state.settings.show_selection_prompt, '选中代理 Cube 后显示“已恢复，可编辑”的提示。'),
                 precision_tool_raycast_optimization: toggle('精确工具拾取优化', state.settings.precision_tool_raycast_optimization, '优化刀具、顶点捕捉等精确工具的拾取范围。'),
-                _navigation: '_',
+                _view_info: info('**视图与面板** 这些选项主要影响拖动视角、大纲刷新和 UV 面板显示。遇到 UV 或大纲卡顿时优先调整这里。'),
+                uv_panel_enabled_when_optimized: toggle('启用原生 UV 面板', state.settings.uv_panel_enabled_when_optimized, '开启后 UV 面板完全按 Blockbench 原生逻辑显示；关闭时使用 MCMO 性能模式。'),
+                uv_panel_selected_cube_limit: number('UV 性能模式显示数量', state.settings.uv_panel_selected_cube_limit, 1, 16, 1, 'UV 性能模式下最多显示多少个已选 Cube 的 UV。大量选择时建议保持 5。'),
                 navigation_render_selected_only: toggle('导航只渲染当前预览', state.settings.navigation_render_selected_only, '旋转或平移视角时减少参与渲染的预览对象。'),
                 hide_selection_helpers_during_navigation: toggle('导航隐藏选择辅助', state.settings.hide_selection_helpers_during_navigation, '移动视角时临时隐藏选框和辅助显示。'),
                 hide_outliner_during_navigation: toggle('导航冻结大纲', state.settings.hide_outliner_during_navigation, '移动视角时暂停大纲和集合刷新。'),
-                uv_panel_enabled_when_optimized: toggle('启用 UV 面板', state.settings.uv_panel_enabled_when_optimized, '开启后 UV 面板完全按原生逻辑显示；关闭时只显示前几个选中 Cube 的 UV。'),
-                uv_panel_selected_cube_limit: { label: 'UV 显示选中数量', type: 'number', value: state.settings.uv_panel_selected_cube_limit, min: 1, max: 32, step: 1, description: 'UV 面板未启用时，最多显示多少个已选 Cube 的 UV。' },
                 hide_preview_overlays_during_navigation: toggle('导航隐藏预览覆层', state.settings.hide_preview_overlays_during_navigation, '移动视角时隐藏 Orbit Gizmo 等预览层覆盖物。'),
+                _advanced_info: info('**高级与诊断** 下面的选项通常不需要调整。只有在显卡压力、窗口拖动卡顿或需要分析用户问题时再打开。'),
                 navigation_reduce_pixel_ratio: toggle('导航降低分辨率', state.settings.navigation_reduce_pixel_ratio, '移动视角时降低渲染分辨率，换取更高帧率。'),
-                navigation_pixel_ratio_scale: {
-                    label: '导航分辨率倍率',
-                    type: 'number',
-                    value: state.settings.navigation_pixel_ratio_scale,
-                    min: 0.25,
-                    max: 1,
-                    step: 0.05,
-                    condition: form => !!form.navigation_reduce_pixel_ratio
-                }
+                navigation_pixel_ratio_scale: number('导航分辨率倍率', state.settings.navigation_pixel_ratio_scale, 0.35, 1, 0.05, '开启“导航降低分辨率”后生效。数值越低越流畅，但画面越糊。', form => !!form.navigation_reduce_pixel_ratio),
+                undo_render_cache_enabled: toggle('撤销重做视觉缓存', state.settings.undo_render_cache_enabled, '保留最近几步代理 Mesh 快照，降低撤销重做后重新合并的概率。'),
+                undo_render_cache_steps: number('视觉缓存步数', state.settings.undo_render_cache_steps, 0, 5, 1, '缓存更多步骤会增加内存占用。正式版建议 3 步以内。', form => !!form.undo_render_cache_enabled),
+                log_debug: toggle('输出诊断日志', state.settings.log_debug, '在控制台输出优化统计、渲染对象审计和调试信息。反馈性能问题时建议临时开启。')
             },
             onConfirm(form) {
                 const prevUVPanelEnabled = state.settings.uv_panel_enabled_when_optimized;
-                Object.assign(state.settings, form);
+                Object.keys(form || {}).forEach(key => {
+                    if (key in state.settings) state.settings[key] = form[key];
+                });
                 resetDragAutofit();
                 applyCompatibilitySafeSettings();
                 if (prevUVPanelEnabled !== state.settings.uv_panel_enabled_when_optimized) applyMCMOPanelOptimizationToggle('uv_panel_enabled_when_optimized');
@@ -13964,14 +14327,14 @@
     function registerUI() {
         const optimize_action = registerAction('mcmo_optimize_model', {
             name: '优化多 Cube 模型',
-            description: '按 Group Chunk 合并 Cube 渲染',
+            description: '合并 Cube 预览渲染，降低大模型视口卡顿',
             icon: 'view_in_ar',
             category: 'tools',
             click: () => runMCMOCommand('Optimize', () => optimizeModel(false))
         });
         const restore_action = registerAction('mcmo_restore_model', {
             name: '恢复 Cube 渲染',
-            description: '删除优化 Mesh，恢复原 Cube Mesh',
+            description: '删除优化代理 Mesh，恢复原生 Cube 渲染',
             icon: 'visibility',
             category: 'tools',
             click: () => runMCMOCommand('恢复中', () => restoreModel(false))
@@ -14051,6 +14414,8 @@
     function registerEvents() {
         addListener('render_frame', handleRenderFrameForDragScheduler);
         addListener('render_frame', () => syncAnimationSelectionHelper(false));
+        addListener('display_animation_frame', () => scheduleAnimationProxyVisualSync(true));
+        addListener('display_default_pose', () => scheduleAnimationProxyVisualSync(true));
         addListener('init_edit', handleUndoRenderInitEdit);
         addListener('finished_edit', scheduleRebuild);
         addListener('finished_edit', handleUndoRenderFinishedEdit);
@@ -14059,6 +14424,9 @@
         addListener('update_selection', refreshNativeVertexSnapSelection);
         addListener('update_selection', handleSelectionHighlightResidueUpdate);
         addListener('update_selection', refreshOutlinerSelectionStateNow);
+        addListener('update_selection', () => {
+            if (shouldUseAnimationProxyMode()) scheduleAnimationProxyVisualSync(true);
+        });
         addListener('undo', data => handleUndoRedo('undo', data));
         addListener('redo', data => handleUndoRedo('redo', data));
         addListener('change_texture', data => {
@@ -14140,7 +14508,7 @@
     Plugin.register(PLUGIN_ID, {
         title: 'Multi Cube Mesh Optimizer',
         author: 'AI Assistant',
-        description: '将多 Cube 模型按 Group Chunk 合并为 three.js Mesh 进行预览优化。',
+        description: '面向大量 Cube 模型的视口性能优化插件。通过代理 Mesh、按需恢复、UV 面板性能模式和 4.12 兼容同步，降低查看、选择和编辑时的卡顿。',
         icon: 'view_in_ar',
         version: VERSION,
         variant: 'both',
@@ -14177,6 +14545,7 @@
             uninstallCubeHighlightPatch();
             uninstallRaycasterPatch();
             uninstallAnimationRaycastPatch();
+            uninstallAnimationSyncPatch();
             uninstallPrecisionToolRaycastPatch();
             uninstallToolSelectPatch();
             uninstallViewModeCompatPatch();

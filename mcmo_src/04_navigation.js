@@ -3,6 +3,7 @@
         navigation_lod_active = active;
         state.optimized_meshes.forEach(mesh => {
             if (!mesh) return;
+            if (active && !mesh.userData.mcmo_box) createLODBoxForMesh(mesh);
             mesh.userData.mcmo_full_visible = !active;
             mesh.visible = !active;
             if (mesh.userData.mcmo_box) mesh.userData.mcmo_box.visible = active && !state.settings.navigation_blank;
@@ -26,6 +27,7 @@
     function createLODBoxForMesh(mesh) {
         const THREE = getTHREE();
         const scene = getPreviewScene();
+        if (!state.settings.navigation_lod) return;
         if (!THREE || !scene || !mesh || !mesh.geometry || mesh.userData.mcmo_box) return;
         mesh.geometry.computeBoundingBox();
         const bb = mesh.geometry.boundingBox;

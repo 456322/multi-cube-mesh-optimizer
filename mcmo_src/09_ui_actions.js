@@ -484,14 +484,14 @@
     function registerUI() {
         const optimize_action = registerAction('mcmo_optimize_model', {
             name: '优化多 Cube 模型',
-            description: '按 Group Chunk 合并 Cube 渲染',
+            description: '合并 Cube 预览渲染，降低大模型视口卡顿',
             icon: 'view_in_ar',
             category: 'tools',
             click: () => runMCMOCommand('Optimize', () => optimizeModel(false))
         });
         const restore_action = registerAction('mcmo_restore_model', {
             name: '恢复 Cube 渲染',
-            description: '删除优化 Mesh，恢复原 Cube Mesh',
+            description: '删除优化代理 Mesh，恢复原生 Cube 渲染',
             icon: 'visibility',
             category: 'tools',
             click: () => runMCMOCommand('恢复中', () => restoreModel(false))

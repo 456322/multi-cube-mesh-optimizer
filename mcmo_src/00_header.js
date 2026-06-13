@@ -2,17 +2,17 @@
     'use strict';
 
     /**
-     * Multi Cube Mesh Optimizer v1.3Beta
+     * Multi Cube Mesh Optimizer v1.3.0
      *
      * 本版本重点：
-     * 1. 固化已验证有效的鼠标移动优化：未按键移动阻止 hover，拖动时按帧合成 move
-     * 2. 清理大量测试用配置项，只保留常用配置
-     * 3. 新增初版编辑模式：按 Group Chunk 恢复当前选择所在组，编辑后可重建已恢复组
-     * 4. 默认使用 empty_geometry + detach，避免原 Cube Mesh 留在 three.js 场景树中
+     * 1. 固化大模型查看态代理渲染：Cube 合并、内部面剔除、原生 mesh 脱离场景树
+     * 2. 整理正式版设置项：常用配置优先，诊断与实验项收拢到高级区域
+     * 3. 加强编辑、撤销重做、可见性切换和 Blockbench 4.12 工具切换同步
+     * 4. 保留 UV 面板性能模式，并允许用户一键恢复原生 UV 面板
      */
 
     const PLUGIN_ID = 'multi_cube_mesh_optimizer';
-    const VERSION = '1.3Beta';
+    const VERSION = '1.3.0';
 
     let actions = [];
     let listeners = [];
@@ -27,6 +27,11 @@
     let animation_navigation_pointer_down_button = -1;
     let animation_navigation_active = false;
     let animation_proxy_mode_timer = null;
+    let animation_sync_patch = null;
+    let animation_sync_raf = null;
+    let animation_onion_skin_depth = 0;
+    let animation_onion_skin_mesh_stash = null;
+    let animation_onion_skin_selection_stash = null;
     let precision_tool_raycast_patch = null;
     let native_precision_navigation_raycast_patch = null;
     let cube_highlight_patch = null;
