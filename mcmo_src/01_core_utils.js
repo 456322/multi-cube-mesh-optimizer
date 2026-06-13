@@ -345,7 +345,8 @@
             state.settings.uv_panel_enabled_when_optimized = true;
         }
         state.settings.static_outliner_when_inactive = false;
-        if (!['root', 'group', 'material'].includes(state.settings.chunk_mode)) state.settings.chunk_mode = 'root';
+        // 1.3 正式版不再暴露普通分 chunk 模式；旧配置里的 group/material 会统一回到稳定 root 路径。
+        state.settings.chunk_mode = 'root';
         if (!['simple', 'culled_faces'].includes(state.settings.build_mode)) state.settings.build_mode = 'culled_faces';
         if (!['smooth', 'compatible'].includes(state.settings.edit_operation_mode)) state.settings.edit_operation_mode = 'smooth';
         state.settings.edit_restore_depth = Math.max(0, Math.min(4, Number(state.settings.edit_restore_depth) || 0));

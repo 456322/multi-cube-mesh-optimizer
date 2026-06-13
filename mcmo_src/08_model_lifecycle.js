@@ -1691,16 +1691,10 @@
 
     function enterEditMode(silent, forceGroupChunk) {
         if (!state.enabled) {
-            if (forceGroupChunk) state.settings.chunk_mode = 'group';
             optimizeModel(true);
         }
-        // 只有“按组恢复”才强制切到 group chunk。
-        // 点击代理只恢复最近/单个 Cube 时继续保持 root chunk，否则选中一次就从 root 切到 group，
-        // 即使取消选中也会一直是更多 Mesh 的渲染路径，导致手感和无选中时不一致。
-        if (forceGroupChunk && state.settings.chunk_mode !== 'group') {
-            state.settings.chunk_mode = 'group';
-            optimizeModel(true);
-        }
+        // forceGroupChunk 仅保留为旧调用兼容；普通优化不再切到 group/material 分块。
+        state.settings.chunk_mode = 'root';
         state.edit_mode = true;
         syncRuntimeHooks();
         if (!silent) quick('MCMO 编辑模式：已恢复原生 Cube 编辑路径');
@@ -1946,10 +1940,10 @@
 
         new Dialog({
             id: 'mcmo_group_manager',
-            title: 'MCMO 组管理 / Chunk 统计',
+            title: 'MCMO 组管理 / 代理统计',
             width: 520,
             lines: [
-                `<p>当前采用按 Group 分 Chunk。这里替代不稳定的“大纲只显示组”CSS 方案。</p>`,
+                `<p>普通优化固定使用 root 代理；这里仅用于查看各组 Cube 数量。</p>`,
                 html,
                 `<p style="opacity:.75;">状态：${state.enabled ? '已优化' : '未优化'}；上次：${state.last_cube_count} Cube / ${state.last_chunk_count} Chunk / ${state.last_build_time}ms</p>`
             ],
@@ -2006,16 +2000,6 @@
                     options: {
                         simple: '普通合并',
                         culled_faces: '剔除内部面'
-                    }
-                },
-                chunk_mode: {
-                    label: '分块方式',
-                    type: 'select',
-                    value: state.settings.chunk_mode,
-                    description: 'root 更适合查看大模型；group 更适合局部编辑。',
-                    options: {
-                        root: '查看优先',
-                        group: '编辑优先'
                     }
                 },
                 animation_proxy_enabled: toggle('动画模式代理', state.settings.animation_proxy_enabled, '在动画模式下让优化代理跟随骨骼。'),

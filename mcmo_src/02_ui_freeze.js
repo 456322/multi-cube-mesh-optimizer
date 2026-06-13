@@ -2260,19 +2260,11 @@
 
     function getChunkId(cube) {
         if (shouldBuildAnimationProxyMode()) return 'anim:' + getAnimationParentChunkKey(getCubeAnimationParentObject(cube));
-        if (state.settings.chunk_mode === 'root') return 'root';
-        if (state.settings.chunk_mode === 'material') return 'material:' + getMaterialKey(getOriginalMaterial(cube));
-        const group = getCubeGroup(cube);
-        if (group) return group.uuid || group.name || 'group';
         return 'root';
     }
 
     function getChunkName(cube) {
         if (shouldBuildAnimationProxyMode()) return 'Anim ' + getAnimationParentChunkName(getCubeAnimationParentObject(cube));
-        if (state.settings.chunk_mode === 'root') return 'Root';
-        if (state.settings.chunk_mode === 'material') return 'Material';
-        const group = getCubeGroup(cube);
-        if (group) return group.name || group.uuid || 'Group';
         return 'Root';
     }
 

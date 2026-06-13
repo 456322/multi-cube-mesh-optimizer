@@ -327,7 +327,7 @@
         restored_chunks: new Set(),
         settings: {
             hide_mode: 'empty_geometry', // 浏览性能优先：查看态默认清空原生几何；进入 edit_mode 后恢复真实 Cube 交给原生编辑
-            chunk_mode: 'root',  // root | group；移动视角优先 root 减少 draw call，编辑阶段可切回 group
+            chunk_mode: 'root',  // 兼容旧配置；普通优化固定 root，动画模式内部按父级拆代理
             build_mode: 'culled_faces', // simple | culled_faces，默认启用内部面剔除；可在设置或工具菜单切回 simple
             mask_restored_proxy_cubes: true, // 恢复原生 Cube 编辑时，仅在代理 BufferGeometry 中临时隐藏同一个 Cube，避免重叠渲染和同步重建
             animation_proxy_enabled: true,
@@ -784,7 +784,8 @@
             state.settings.uv_panel_enabled_when_optimized = true;
         }
         state.settings.static_outliner_when_inactive = false;
-        if (!['root', 'group', 'material'].includes(state.settings.chunk_mode)) state.settings.chunk_mode = 'root';
+        // 1.3 正式版不再暴露普通分 chunk 模式；旧配置里的 group/material 会统一回到稳定 root 路径。
+        state.settings.chunk_mode = 'root';
         if (!['simple', 'culled_faces'].includes(state.settings.build_mode)) state.settings.build_mode = 'culled_faces';
         if (!['smooth', 'compatible'].includes(state.settings.edit_operation_mode)) state.settings.edit_operation_mode = 'smooth';
         state.settings.edit_restore_depth = Math.max(0, Math.min(4, Number(state.settings.edit_restore_depth) || 0));
@@ -3258,19 +3259,11 @@
 
     function getChunkId(cube) {
         if (shouldBuildAnimationProxyMode()) return 'anim:' + getAnimationParentChunkKey(getCubeAnimationParentObject(cube));
-        if (state.settings.chunk_mode === 'root') return 'root';
-        if (state.settings.chunk_mode === 'material') return 'material:' + getMaterialKey(getOriginalMaterial(cube));
-        const group = getCubeGroup(cube);
-        if (group) return group.uuid || group.name || 'group';
         return 'root';
     }
 
     function getChunkName(cube) {
         if (shouldBuildAnimationProxyMode()) return 'Anim ' + getAnimationParentChunkName(getCubeAnimationParentObject(cube));
-        if (state.settings.chunk_mode === 'root') return 'Root';
-        if (state.settings.chunk_mode === 'material') return 'Material';
-        const group = getCubeGroup(cube);
-        if (group) return group.name || group.uuid || 'Group';
         return 'Root';
     }
 
@@ -13463,16 +13456,10 @@
 
     function enterEditMode(silent, forceGroupChunk) {
         if (!state.enabled) {
-            if (forceGroupChunk) state.settings.chunk_mode = 'group';
             optimizeModel(true);
         }
-        // 只有“按组恢复”才强制切到 group chunk。
-        // 点击代理只恢复最近/单个 Cube 时继续保持 root chunk，否则选中一次就从 root 切到 group，
-        // 即使取消选中也会一直是更多 Mesh 的渲染路径，导致手感和无选中时不一致。
-        if (forceGroupChunk && state.settings.chunk_mode !== 'group') {
-            state.settings.chunk_mode = 'group';
-            optimizeModel(true);
-        }
+        // forceGroupChunk 仅保留为旧调用兼容；普通优化不再切到 group/material 分块。
+        state.settings.chunk_mode = 'root';
         state.edit_mode = true;
         syncRuntimeHooks();
         if (!silent) quick('MCMO 编辑模式：已恢复原生 Cube 编辑路径');
@@ -13718,10 +13705,10 @@
 
         new Dialog({
             id: 'mcmo_group_manager',
-            title: 'MCMO 组管理 / Chunk 统计',
+            title: 'MCMO 组管理 / 代理统计',
             width: 520,
             lines: [
-                `<p>当前采用按 Group 分 Chunk。这里替代不稳定的“大纲只显示组”CSS 方案。</p>`,
+                `<p>普通优化固定使用 root 代理；这里仅用于查看各组 Cube 数量。</p>`,
                 html,
                 `<p style="opacity:.75;">状态：${state.enabled ? '已优化' : '未优化'}；上次：${state.last_cube_count} Cube / ${state.last_chunk_count} Chunk / ${state.last_build_time}ms</p>`
             ],
@@ -13778,16 +13765,6 @@
                     options: {
                         simple: '普通合并',
                         culled_faces: '剔除内部面'
-                    }
-                },
-                chunk_mode: {
-                    label: '分块方式',
-                    type: 'select',
-                    value: state.settings.chunk_mode,
-                    description: 'root 更适合查看大模型；group 更适合局部编辑。',
-                    options: {
-                        root: '查看优先',
-                        group: '编辑优先'
                     }
                 },
                 animation_proxy_enabled: toggle('动画模式代理', state.settings.animation_proxy_enabled, '在动画模式下让优化代理跟随骨骼。'),
@@ -14508,7 +14485,7 @@
     Plugin.register(PLUGIN_ID, {
         title: 'Multi Cube Mesh Optimizer',
         author: 'AI Assistant',
-        description: '面向大量 Cube 模型的视口性能优化插件。通过代理 Mesh、按需恢复、UV 面板性能模式和 4.12 兼容同步，降低查看、选择和编辑时的卡顿。',
+        description: '面向 Blockbench 大量 Cube 模型的视口性能优化插件。通过合并代理、按需恢复、UV 面板性能模式、动画代理和 4.12 兼容处理，降低查看、选择、编辑、隐藏显示和撤销重做时的卡顿。',
         icon: 'view_in_ar',
         version: VERSION,
         variant: 'both',

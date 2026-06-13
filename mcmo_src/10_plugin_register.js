@@ -122,7 +122,7 @@
     Plugin.register(PLUGIN_ID, {
         title: 'Multi Cube Mesh Optimizer',
         author: 'AI Assistant',
-        description: '面向大量 Cube 模型的视口性能优化插件。通过代理 Mesh、按需恢复、UV 面板性能模式和 4.12 兼容同步，降低查看、选择和编辑时的卡顿。',
+        description: '面向 Blockbench 大量 Cube 模型的视口性能优化插件。通过合并代理、按需恢复、UV 面板性能模式、动画代理和 4.12 兼容处理，降低查看、选择、编辑、隐藏显示和撤销重做时的卡顿。',
         icon: 'view_in_ar',
         version: VERSION,
         variant: 'both',

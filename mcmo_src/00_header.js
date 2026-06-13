@@ -323,7 +323,7 @@
         restored_chunks: new Set(),
         settings: {
             hide_mode: 'empty_geometry', // 浏览性能优先：查看态默认清空原生几何；进入 edit_mode 后恢复真实 Cube 交给原生编辑
-            chunk_mode: 'root',  // root | group；移动视角优先 root 减少 draw call，编辑阶段可切回 group
+            chunk_mode: 'root',  // 兼容旧配置；普通优化固定 root，动画模式内部按父级拆代理
             build_mode: 'culled_faces', // simple | culled_faces，默认启用内部面剔除；可在设置或工具菜单切回 simple
             mask_restored_proxy_cubes: true, // 恢复原生 Cube 编辑时，仅在代理 BufferGeometry 中临时隐藏同一个 Cube，避免重叠渲染和同步重建
             animation_proxy_enabled: true,
