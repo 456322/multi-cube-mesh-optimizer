@@ -4,25 +4,47 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
-const SRC_DIR = join(ROOT, 'mcmo_src');
+const SRC_DIR = join(ROOT, 'mcmo_src', 'vbo');
 const OUT_FILE = join(ROOT, 'multi_cube_mesh_optimizer.js');
 
 const PARTS = [
-    '00_header.js',
-    '01_core_utils.js',
-    '02_ui_freeze.js',
-    '03_precision_tools.js',
-    '04_navigation.js',
-    '05_async_pick.js',
-    '06_edit_transform.js',
-    '07_mesh_runtime.js',
-    '08_model_lifecycle.js',
-    '09_ui_actions.js',
-    '10_plugin_register.js',
+    'header.js',
+    'geometry.js',
+    'frustum.js',
+    'group_batches.js',
+    'selection_batches.js',
+    'rigid_mesh.js',
+    'selection_controls.js',
+    'large_selection.js',
+    'paint_grid.js',
+    'viewport_modes.js',
+    'model.js',
+    'bulk_actions.js',
+    'bulk_undo.js',
+    'area_selection.js',
+    'duplicate.js',
+    'delete.js',
+    'bulk_commit.js',
+    'bulk_transform.js',
+    'scale_dialog.js',
+    'size_slider.js',
+    'edit_events.js',
+    'renderer.js',
+    'billboard.js',
+    'schedule.js',
+    'viewport_ui.js',
+    'hover_index.js',
+    'hover.js',
+    'timeline.js',
+    'vue_panels.js',
+    'uv_panel.js',
+    'fps.js',
+    'ui.js',
+    'plugin.js',
 ];
 
 const banner = `// GENERATED FILE - DO NOT EDIT DIRECTLY.
-// Edit files in mcmo_src/ and run: node mcmo_build.mjs
+// Edit files in mcmo_src/vbo/ and run: node mcmo_build.mjs
 
 `;
 

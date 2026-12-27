@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0-Preview
+
+- Cache Cube vertex and index buffers while preserving native scene objects for editing and other plugins.
+- Batch compatible geometry and outlines, cull offscreen regions and reduce repeated work during camera movement.
+- Accelerate selection, viewport box selection, duplication, deletion and large transform previews.
+- Preview model scaling on the GPU, including Bedrock box-UV models. Apply geometry and UV changes on confirmation and discard cancelled previews without rebuilding the model.
+- Reduce outliner, UV and timeline updates. Reuse geometry across painting, animation, pose and display modes.
+- Show the scale preview path in the dialog and preserve enabled projects when reloading this version from a local file.
+
 ## 1.3.0
 
 - Promoted the 1.3 beta line to a stable release.

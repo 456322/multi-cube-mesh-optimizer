@@ -1,0 +1,311 @@
+import assert from 'node:assert/strict';
+
+// Run inside the real desktop renderer. Keep the timings diagnostic, and
+// assert component counts and behavior instead of machine-dependent timings.
+export async function runVueSmoke(evaluate, until) {
+    const run = fn => evaluate('(' + fn.toString() + ')()');
+    const native = await run(async () => {
+        newProject(Formats.free);
+        const dest = new Group({name: 'destination'}).init();
+        const group = new Group({name: 'source'}).init();
+        group.isOpen = true;
+        const cubes = Array.from({length: 1000}, (_, i) =>
+            new Cube({name: 'fixture_' + i, color: i % 2}).addTo(group).init());
+        Canvas.updateAll();
+        await Vue.nextTick();
+        const panel = Outliner.vue, uv = UVEditor.vue;
+        const tree = Vue.component('vue-tree-item');
+        const list = document.getElementById('cubes_list');
+        const row = node => document.getElementById(node.uuid)?.firstElementChild;
+        const rows = () => panel.$children.find(c => c.node === group).$children.filter(c => c.node instanceof Cube);
+        const initialRow = row(cubes[0]), input = initialRow.querySelector('input.cube_name');
+        const initialHeight = list.scrollHeight;
+        const originalIsolation = list.style.isolation;
+        const uvRender = uv.$options.render, hooks = tree.options.beforeMount;
+        const rowRender = rows()[0].$options.render;
+        const originalIcon = Vue.component('dynamic-icon');
+        async function measure() {
+            const items = rows();
+            const icons = items.reduce((n, row) => n + row.$children.length, 0);
+            let checks = 0;
+            const proto = Cube.prototype;
+            const descriptor = Object.getOwnPropertyDescriptor(proto, 'isIconEnabled');
+            const original = proto.isIconEnabled;
+            proto.isIconEnabled = function(...args) {
+                checks++;
+                return original.apply(this, args);
+            };
+            try {
+                const start = performance.now();
+                for (const cube of cubes) cube.selected = true;
+                await Vue.nextTick();
+                const elapsed = performance.now() - start;
+                const selected = list.querySelectorAll('.outliner_object.selected').length;
+                const selectChecks = checks;
+                for (const cube of cubes) cube.selected = false;
+                await Vue.nextTick();
+                return {icons, selectChecks, selected, cleared: !list.querySelector('.outliner_object.selected'),
+                    ms: Math.round(elapsed * 10) / 10};
+            } finally {
+                if (descriptor) Object.defineProperty(proto, 'isIconEnabled', descriptor);
+                else delete proto.isIconEnabled;
+            }
+        }
+        async function measureUV() {
+            const descriptor = Object.getOwnPropertyDescriptor(uv, 'mappable_elements');
+            const snapshot = {all_elements: uv.all_elements, elements: uv.elements, display_uv: uv.display_uv,
+                texture: uv.texture, mode: uv.mode};
+            let reads = 0;
+            Object.defineProperty(uv, 'mappable_elements', {...descriptor, get() {
+                reads++;
+                return descriptor.get.call(this);
+            }});
+            try {
+                uv.all_elements = cubes.slice(0, 100);
+                uv.elements = cubes.slice(0, 40);
+                uv.display_uv = 'all_elements';
+                uv.mode = 'uv';
+                uv.texture = 0;
+                const flags = () => {
+                    const faces = Array.from(uv.$el.querySelectorAll('.cube_uv_face'));
+                    return [faces.length, faces.filter(f => !f.classList.contains('unselected')).length,
+                        faces[0]?.classList.contains('unselected')];
+                };
+                await Vue.nextTick();
+                reads = 0;
+                uv.$forceUpdate();
+                await Vue.nextTick();
+                const sample = {reads, initial: flags()};
+                uv.elements.splice(0, 1, cubes[51]);
+                await Vue.nextTick();
+                sample.swap = flags();
+                cubes[51].locked = true;
+                await Vue.nextTick();
+                sample.locked = flags();
+                cubes[51].locked = false;
+                uv.display_uv = 'selected_elements';
+                await Vue.nextTick();
+                sample.selectedOnly = flags();
+                return sample;
+            } finally {
+                Object.defineProperty(uv, 'mappable_elements', descriptor);
+                Object.assign(uv, snapshot);
+                await Vue.nextTick();
+            }
+        }
+        const result = {list: await measure(), uv: await measureUV()};
+        // A third party may override a row method without using event listeners.
+        const custom = rows().at(-1);
+        if (custom.getOutlinerNodeClasses) {
+            const original = custom.getOutlinerNodeClasses;
+            custom.getOutlinerNodeClasses = node => original(node).concat('external_class');
+            custom.$forceUpdate();
+            await Vue.nextTick();
+        }
+        window.vueProbe = {dest, group, panel, uv, cubes, list, row, rows, initialRow, input, initialHeight,
+            uvRender, hooks, tree, originalIcon, rowRender, measure, measureUV, custom, originalIsolation};
+        return result;
+    });
+    await evaluate('BarItems.mcmo_optimize_model.click()');
+    await until(() => evaluate('window.__mcmo_api.isEnabled() && vueProbe.rows()[0].mcmoRowSelected === false'),
+        'mounted Vue rows');
+    const optimized = await run(async () => {
+        const {row, cubes, initialRow, input, initialHeight, list, custom, measure, measureUV} = vueProbe;
+        return {list: await measure(), uv: await measureUV(), sameRow: row(cubes[0]) === initialRow,
+            sameInput: initialRow.querySelector('input.cube_name') === input, height: list.scrollHeight === initialHeight,
+            isolated: getComputedStyle(list).isolation === 'isolate',
+            custom: !custom.getOutlinerNodeClasses || row(custom.node).classList.contains('external_class')};
+    });
+    for (const sample of [native, optimized]) {
+        assert.equal(sample.list.selected, 1000);
+        assert.equal(sample.list.cleared, true);
+        assert.deepEqual(sample.uv.initial, [600, 240, false]);
+        assert.deepEqual(sample.uv.swap, [600, 240, true]);
+        assert.deepEqual(sample.uv.locked, [594, 234, true]);
+        assert.deepEqual(sample.uv.selectedOnly, [240, 240, false]);
+    }
+    assert.ok(native.list.icons >= 2000 && optimized.list.icons <= 2, JSON.stringify({native, optimized}));
+    assert.ok(native.list.selectChecks >= 3000 && optimized.list.selectChecks <= 3);
+    assert.ok(optimized.sameRow && optimized.sameInput && optimized.height && optimized.custom && optimized.isolated);
+    assert.ok(optimized.uv.reads < 50, JSON.stringify(optimized.uv));
+    const actions = await run(async () => {
+        const {dest, group, panel, cubes, list, row, rows, originalIcon} = vueProbe;
+        const [a, b] = cubes;
+        const check = (ok, label) => { if (!ok) throw new Error(label); };
+        const tick = async () => { TickUpdates.Run(); await Vue.nextTick(); };
+        const mouse = (el, type, point = {}) => el.dispatchEvent(new MouseEvent(type, {
+            button: 0, buttons: type === 'mouseup' ? 0 : 1, bubbles: true, cancelable: true, ...point
+        }));
+        row(a).click();
+        await tick();
+        check(a.selected && row(a).classList.contains('selected'), 'click did not select');
+        row(b).click();
+        await tick();
+        check(!a.selected && b.selected && !row(a).classList.contains('selected') &&
+            row(b).classList.contains('selected'), 'selection did not move');
+        const visibility = item => row(item).querySelector('[toggle="visibility"]');
+        mouse(visibility(a), 'mousedown');
+        mouse(visibility(b), 'mousemove');
+        mouse(document, 'mouseup');
+        await tick();
+        check(!a.visibility && !b.visibility && !a.mesh.visible && !b.mesh.visible &&
+            visibility(a).classList.contains('icon_off'), 'drag toggle did not hide both Cubes');
+        Undo.undo();
+        await tick();
+        check(a.visibility && b.visibility && !visibility(a).classList.contains('icon_off'), 'toggle undo');
+        a.rename();
+        const input = row(a).querySelector('input.cube_name');
+        check(!input.disabled && document.activeElement === input, 'rename did not focus the input');
+        input.value = 'unique_renamed';
+        input.dispatchEvent(new Event('input', {bubbles: true}));
+        await Vue.nextTick();
+        stopRenameOutliner(true);
+        await tick();
+        check(a.name === 'unique_renamed' && input.disabled, 'name was not saved');
+        panel.options.search_term = 'unique_renamed';
+        await Vue.nextTick();
+        check(row(a) && !row(b), 'search filter');
+        panel.options.search_term = '';
+        await Vue.nextTick();
+        check(!!row(b), 'search reset');
+        row(group).querySelector('.icon-open-state').click();
+        await Vue.nextTick();
+        check(!row(a), 'collapse');
+        row(group).querySelector('.icon-open-state').click();
+        await Vue.nextTick();
+        check(!!row(a) && rows()[0].$children.length === 0, 'expand with optimized rows');
+        list.scrollTop = 0;
+        row(a).click();
+        await tick();
+        const point = el => {
+            const rect = el.getBoundingClientRect();
+            return {clientX: rect.left + 50, clientY: rect.top + rect.height / 2};
+        };
+        const from = point(row(a)), to = point(row(dest));
+        mouse(row(a), 'mousedown', from);
+        mouse(document, 'mousemove', to);
+        mouse(document, 'mousemove', to);
+        mouse(document, 'mouseup', to);
+        await tick();
+        check(a.parent === dest, 'native hierarchy drag did not reparent the Cube');
+        check(Vue.component('dynamic-icon') === originalIcon, 'global icon registration changed');
+        const testRow = rows()[0];
+        const sample = testRow.node;
+        if (testRow.getOutlinerNodeClasses) {
+            const listener = ({node, classes}) => {
+                if (node === sample && node.selected) classes.push('late_plugin_class');
+            };
+            Blockbench.on('get_outliner_node_classes', listener);
+            try {
+                sample.selected = true;
+                await Vue.nextTick();
+                check(row(sample).classList.contains('late_plugin_class'), 'dynamically registered class hook');
+                sample.selected = false;
+                await Vue.nextTick();
+                check(!row(sample).classList.contains('late_plugin_class'), 'removed plugin class');
+            } finally {
+                Blockbench.removeListener('get_outliner_node_classes', listener);
+            }
+        }
+        const configure = value => {
+            BarItems.mcmo_settings.click();
+            const dialog = Dialog.open;
+            dialog.setFormValues({vue_panels: value});
+            dialog.confirm();
+        };
+        sample.selected = true;
+        await Vue.nextTick();
+        sample.selected = false;
+        configure(false);
+        await Vue.nextTick();
+        check(!row(sample).classList.contains('selected') && testRow.$children.length >= 2,
+            'disabling while selection is pending');
+        check(window.__mcmo_api.isEnabled() && UVEditor.vue.$options.render === vueProbe.uvRender,
+            'panel setting must preserve VBO and restore the UV template');
+        check(list.style.isolation === vueProbe.originalIsolation, 'outliner isolation survived disabling panel optimization');
+
+        const cameraListeners = Blockbench.events.update_camera_position?.length ?? 0;
+        const preview = Preview.selected;
+        const {controls} = preview;
+        const controlListeners = ['start', 'end', 'change'].map(type => controls._listeners?.[type]?.length ?? 0);
+        const position = preview.camera.position.clone();
+        const inputBeforeMotion = row(sample).querySelector('input.cube_name');
+        const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+        const allNative = () => rows().every(r => !('mcmoRowSelected' in r));
+        const turnCamera = () => {
+            controls.rotateLeft(0.0125);
+            return controls.update();
+        };
+        // Let Chromium lay out the 1,000 restored native rows before timing
+        // continuous motion. In a hidden window this first paint alone can
+        // exceed the 100ms idle interval between synthetic camera events.
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        try {
+            configure(true);
+            check((Blockbench.events.update_camera_position?.length ?? 0) === cameraListeners + 1,
+                'mounted rows did not listen for camera motion');
+            check(['start', 'end'].every((type, i) => controls._listeners[type].length === controlListeners[i] + 1),
+                'mounted rows did not listen for camera navigation');
+            check(turnCamera() && !preview.camera.position.equals(position), 'camera did not turn');
+            row(sample).click();
+            await tick();
+            check(sample.selected && row(sample).classList.contains('selected') &&
+                row(sample).querySelector('input.cube_name') === inputBeforeMotion, 'native row was not usable during motion');
+            for (let i = 0; i < 12; i++) {
+                turnCamera();
+                await wait(12);
+            }
+            check(allNative(), 'background row conversion ran during camera motion');
+
+            // Exercise the notifications from OrbitControls without picking a
+            // viewport hit or moving the camera during the held interval.
+            controls.dispatchEvent({type: 'start'});
+            const height = list.scrollHeight;
+            list.scrollTop = height;
+            await wait(180);
+            check(allNative(), 'background row conversion ran while navigation was held without movement');
+            const last = row(cubes[cubes.length - 1]);
+            const bounds = last.getBoundingClientRect();
+            check(list.scrollTop > 0 && list.scrollHeight === height && last.contains(document.elementFromPoint(
+                bounds.left + 35, bounds.top + bounds.height / 2)), 'held camera broke outliner scrolling or hit testing');
+            list.scrollTop = 0;
+            controls.dispatchEvent({type: 'end'});
+            const deadline = performance.now() + 2500;
+            while (allNative() && performance.now() < deadline) await wait(20);
+            check(!allNative(), 'background row conversion did not resume after native navigation ended');
+
+            configure(false);
+            await tick();
+            configure(true);
+            controls.dispatchEvent({type: 'start'});
+            await wait(180);
+            check(allNative(), 'background row conversion ran while waiting for a navigation cancellation');
+            // The stock controls need not emit end on pointer cancellation.
+            document.dispatchEvent(new PointerEvent('pointercancel', {pointerType: 'mouse'}));
+        } finally {
+            preview.camera.position.copy(position);
+            controls.update();
+        }
+        return {drag: true, rename: true, search: true, toggle: true, settings: true, cameraPaused: true, heldCamera: true,
+            cameraListeners, controlListeners, errors: (window.ErrorLog || []).slice()};
+    });
+    assert.deepEqual(actions.errors, []);
+    await until(() => evaluate(`vueProbe.rows().every(r => 'mcmoRowSelected' in r) &&
+        (Blockbench.events.update_camera_position?.length ?? 0) === ${actions.cameraListeners} &&
+        ['start', 'end', 'change'].every((type, i) =>
+            (Preview.selected.controls._listeners?.[type]?.length ?? 0) === ${JSON.stringify(actions.controlListeners)}[i])`),
+        'resume converting rows after camera cancellation');
+    await evaluate('BarItems.mcmo_restore_model.click()');
+    await until(() => evaluate('!window.__mcmo_api.isEnabled()'), 'Vue restore');
+    const restored = await run(async () => {
+        await Vue.nextTick();
+        const {tree, hooks, uv, uvRender, rows, rowRender} = vueProbe;
+        const result = vueProbe.list.style.isolation === vueProbe.originalIsolation &&
+            tree.options.beforeMount === hooks && uv.$options.render === uvRender &&
+            rows().every(r => r.$options.render === rowRender && r.$children.length >= 2 && !('mcmoRowSelected' in r));
+        delete window.vueProbe;
+        return result;
+    });
+    assert.equal(restored, true);
+    return {native, optimized, actions, restored};
+}
