@@ -376,7 +376,12 @@ export async function runVueSmoke(evaluate, until) {
         const allNative = () => rows().every(r => !('mcmoRowSelected' in r));
         const turnCamera = () => {
             controls.rotateLeft(0.0125);
-            return controls.update();
+            const changed = controls.update();
+            // Blockbench 4.12 emits this host event through its camera
+            // update path. Calling OrbitControls.update() directly in this
+            // fixture bypasses that wrapper, so reproduce the real signal.
+            Blockbench.dispatchEvent('update_camera_position', {preview});
+            return changed;
         };
         // Let Chromium lay out the 1,000 restored native rows before timing
         // continuous motion. In a hidden window this first paint alone can

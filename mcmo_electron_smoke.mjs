@@ -159,6 +159,12 @@ async function runSmoke() {
     if (values['paint-vue-only']) {
         const {runPaintUVOverlaySmoke} = await import('./tests/mcmo_vue_smoke.mjs');
         console.log('Paint UV overlay', JSON.stringify(await runPaintUVOverlaySmoke(evaluate, until)));
+        const {runVueSmoke} = await import('./tests/mcmo_vue_smoke.mjs');
+        const vue = await runVueSmoke(evaluate, until);
+        console.log('Vue panels', JSON.stringify({nativeRows: vue.native.list.icons,
+            optimizedRows: vue.optimized.list.icons, paintFaces: vue.optimized.uv.paintOverlay.faces,
+            canvasFaces: vue.optimized.uv.paintOverlay.canvasFaces, pixels: vue.optimized.uv.paintOverlay.pixels,
+            restored: vue.restored}));
         const {runPaintModeSmoke} = await import('./tests/mcmo_paint_mode_smoke.mjs');
         console.log('Paint mode', JSON.stringify(await runPaintModeSmoke(evaluate, until)));
         return;
