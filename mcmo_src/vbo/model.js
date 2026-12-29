@@ -1,19 +1,39 @@
     // Three r129 sorts translucent meshes by object depth. Only binary
     // alpha maps can use ordinary pages without an ordered index stream.
+    const binaryAlphaCache = new WeakMap();
     function hasBinaryAlpha(map, image = map?.image) {
         if (!image || !image.width || !image.height || map.magFilter !== THREE.NearestFilter ||
             map.minFilter !== THREE.NearestFilter) return false;
         try {
             const ctx = image.getContext && image.getContext('2d');
             if (!ctx) return false;
+            const nativeRead = typeof CanvasRenderingContext2D !== 'undefined' &&
+                ctx.getImageData === CanvasRenderingContext2D.prototype.getImageData &&
+                Function.prototype.toString.call(ctx.getImageData).includes('[native code]');
+            const cached = nativeRead && binaryAlphaCache.get(map);
+            if (cached && cached.version === map.version && cached.image === image &&
+                cached.width === image.width && cached.height === image.height &&
+                cached.magFilter === map.magFilter && cached.minFilter === map.minFilter && cached.context === ctx) {
+                return cached.binary;
+            }
+            const version = map.version, width = image.width, height = image.height;
+            let binary = true;
             const rows = Math.max(1, Math.floor(262144 / image.width));
             for (let y = 0; y < image.height; y += rows) {
                 const pixels = ctx.getImageData(0, y, image.width, Math.min(rows, image.height - y)).data;
                 for (let i = 3; i < pixels.length; i += 4) {
-                    if (pixels[i] !== 0 && pixels[i] !== 255) return false;
+                    if (pixels[i] !== 0 && pixels[i] !== 255) {
+                        binary = false;
+                        break;
+                    }
                 }
+                if (!binary) break;
             }
-            return true;
+            if (nativeRead && version === map.version && width === image.width && height === image.height) {
+                binaryAlphaCache.set(map, {version, image, width, height, context: ctx,
+                    magFilter: map.magFilter, minFilter: map.minFilter, binary});
+            }
+            return binary;
         } catch {
             return false;
         }
@@ -277,6 +297,10 @@
         }
 
         needsNative(cube, mesh) {
+            // During a viewport paint stroke, retain only the Cube whose
+            // native hit is currently receiving the stroke. Other paint
+            // Cubes keep using their cached VBO pages.
+            if (this.workspace === 'paint' && cube === paintNativeTarget) return true;
             if (this.modeSelection) {
                 const line = mesh.outline;
                 if (line?.visible && (line.parent !== mesh || !stockControlNode(line) ||

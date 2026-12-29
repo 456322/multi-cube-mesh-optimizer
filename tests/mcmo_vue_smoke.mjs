@@ -1,5 +1,66 @@
 import assert from 'node:assert/strict';
 
+export async function runPaintUVOverlaySmoke(evaluate, until) {
+    const baseline = await evaluate(`(async () => {
+        newProject(Formats.free);
+        const cubes = Array.from({length: 256}, (_, i) => {
+            const x = i % 16, y = Math.floor(i / 16);
+            return new Cube({name: 'paint_uv_' + i, from: [x, y, 0], to: [x + 1, y + 1, 1]}).init();
+        });
+        Canvas.updateAll();
+        const uv = UVEditor.vue;
+        uv.all_elements = cubes;
+        uv.elements = cubes.slice(0, 40);
+        uv.display_uv = 'all_elements';
+        uv.texture = 0;
+        uv.mode = 'paint';
+        uv.uv_overlay = true;
+        await Vue.nextTick();
+        const frame = uv.$refs.frame;
+        const result = {faces: frame.querySelectorAll('.cube_uv_face').length,
+            canvasFaces: Number(frame.querySelector('.mcmo-uv-background')?.dataset.faces || 0),
+            hasCanvas: !!frame.querySelector('.mcmo-uv-background')};
+        window.mcmoPaintUVSmoke = {project: Project, cubes, uv, result, originalRender: uv.$options.render};
+        return result;
+    })()`);
+    assert.equal(baseline.faces, 1536, JSON.stringify(baseline));
+    assert.equal(baseline.hasCanvas, false, JSON.stringify(baseline));
+    await evaluate('BarItems.mcmo_optimize_model.click()');
+    await until(() => evaluate('window.__mcmo_api.isEnabled() && mcmoPaintUVSmoke.uv.$options.render !== mcmoPaintUVSmoke.originalRender'),
+        'paint UV overlay optimization');
+    const optimized = await evaluate(`(async () => {
+        const {uv} = mcmoPaintUVSmoke;
+        await Vue.nextTick();
+        const frame = uv.$refs.frame;
+        const overlay = {faces: frame.querySelectorAll('.cube_uv_face').length,
+            canvasFaces: Number(frame.querySelector('.mcmo-uv-background')?.dataset.faces || 0),
+            hasCanvas: !!frame.querySelector('.mcmo-uv-background'),
+            textureWrapper: !!uv.$refs.texture_canvas_wrapper,
+            toggle: !!document.getElementById('toggle_uv_overlay_anchor')};
+        uv.uv_overlay = false;
+        await Vue.nextTick();
+        overlay.off = {faces: frame.querySelectorAll('.cube_uv_face').length,
+            hasCanvas: !!frame.querySelector('.mcmo-uv-background')};
+        return overlay;
+    })()`);
+    try {
+        assert.equal(optimized.faces, 240, JSON.stringify(optimized));
+        assert.equal(optimized.canvasFaces, 1296, JSON.stringify(optimized));
+        assert.ok(optimized.hasCanvas && optimized.textureWrapper && optimized.toggle, JSON.stringify(optimized));
+        assert.deepEqual(optimized.off, {faces: 0, hasCanvas: false}, JSON.stringify(optimized));
+    } finally {
+        await evaluate(`(async () => {
+            const {project, uv} = mcmoPaintUVSmoke;
+            uv.uv_overlay = false;
+            if (window.__mcmo_api?.isEnabled()) BarItems.mcmo_restore_model.click();
+            await Vue.nextTick();
+            await project.close(true);
+            delete window.mcmoPaintUVSmoke;
+        })()`);
+    }
+    return {baseline, optimized};
+}
+
 // Run inside the real desktop renderer. Keep the timings diagnostic, and
 // assert component counts and behavior instead of machine-dependent timings.
 export async function runVueSmoke(evaluate, until) {
@@ -54,7 +115,7 @@ export async function runVueSmoke(evaluate, until) {
         async function measureUV() {
             const descriptor = Object.getOwnPropertyDescriptor(uv, 'mappable_elements');
             const snapshot = {all_elements: uv.all_elements, elements: uv.elements, display_uv: uv.display_uv,
-                texture: uv.texture, mode: uv.mode};
+                texture: uv.texture, mode: uv.mode, uv_overlay: uv.uv_overlay};
             let reads = 0;
             Object.defineProperty(uv, 'mappable_elements', {...descriptor, get() {
                 reads++;
@@ -86,6 +147,73 @@ export async function runVueSmoke(evaluate, until) {
                 uv.display_uv = 'selected_elements';
                 await Vue.nextTick();
                 sample.selectedOnly = flags();
+
+                uv.all_elements = cubes.slice(0, 256);
+                uv.elements = cubes.slice(0, 40);
+                uv.display_uv = 'all_elements';
+                uv.mode = 'paint';
+                uv.uv_overlay = true;
+                uv.texture = 0;
+                await Vue.nextTick();
+                const paintFrame = uv.$refs.frame;
+                const paintFaces = Array.from(paintFrame.querySelectorAll('.cube_uv_face'));
+                const frameRect = paintFrame.getBoundingClientRect();
+                const frameStyle = getComputedStyle(paintFrame);
+                const borderLeft = parseFloat(frameStyle.borderLeftWidth) || 0;
+                const borderTop = parseFloat(frameStyle.borderTopWidth) || 0;
+                const rectangles = paintFaces.slice(40 * 6).map(face => {
+                    const rect = face.getBoundingClientRect();
+                    const style = getComputedStyle(face);
+                    // Absolutely positioned UV rows use the frame's inner
+                    // padding edge as their origin, while the DOM rect starts
+                    // at the outer border box.
+                    return [rect.left - frameRect.left - borderLeft, rect.top - frameRect.top - borderTop,
+                        rect.width, rect.height,
+                        style.borderTopColor, parseFloat(style.borderTopWidth)];
+                });
+                const overlayCanvas = paintFrame.querySelector('.mcmo-uv-background');
+                function compareOverlayPixels(canvas, reference) {
+                    if (!canvas || !reference?.length) return null;
+                    const ref = document.createElement('canvas');
+                    ref.width = canvas.width;
+                    ref.height = canvas.height;
+                    const context = ref.getContext('2d');
+                    const x = parseFloat(canvas.style.left) || 0;
+                    const y = parseFloat(canvas.style.top) || 0;
+                    const width = parseFloat(canvas.style.width);
+                    const height = parseFloat(canvas.style.height);
+                    if (!(width > 0 && height > 0)) return null;
+                    const sx = canvas.width / width, sy = canvas.height / height;
+                    context.setTransform(sx, 0, 0, sy, -x * sx, -y * sy);
+                    for (const [left, top, w, h, color, line] of reference) {
+                        context.strokeStyle = color;
+                        context.lineWidth = line;
+                        context.strokeRect(left + line / 2, top + line / 2, w - line, h - line);
+                    }
+                    const actual = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+                    const expected = context.getImageData(0, 0, ref.width, ref.height).data;
+                    let different = 0, painted = 0;
+                    for (let i = 0; i < actual.length; i += 4) {
+                        if (actual[i + 3] || actual[i] || actual[i + 1] || actual[i + 2]) painted++;
+                        if (actual[i] !== expected[i] || actual[i + 1] !== expected[i + 1] ||
+                            actual[i + 2] !== expected[i + 2] || actual[i + 3] !== expected[i + 3]) different++;
+                    }
+                    return {different, painted};
+                }
+                sample.paintOverlay = {faces: paintFaces.length,
+                    canvasFaces: Number(overlayCanvas?.dataset.faces || 0), hasCanvas: !!overlayCanvas,
+                    selectionOutline: !!paintFrame.querySelector('#uv_selection_outline'),
+                    textureWrapper: !!uv.$refs.texture_canvas_wrapper,
+                    overlayToggle: !!document.getElementById('toggle_uv_overlay_anchor'),
+                    rectangles, pixels: compareOverlayPixels(overlayCanvas, window.vueProbe?.paintOverlayReference)};
+                if (!window.vueProbe?.paintOverlayReference) window.vueProbePaintOverlayReference = rectangles;
+                else sample.paintOverlay.pixels = compareOverlayPixels(overlayCanvas, window.vueProbe.paintOverlayReference);
+
+                uv.uv_overlay = false;
+                await Vue.nextTick();
+                sample.paintOverlayOff = {faces: uv.$refs.frame.querySelectorAll('.cube_uv_face').length,
+                    hasCanvas: !!uv.$refs.frame.querySelector('.mcmo-uv-background'),
+                    selectionOutline: !!uv.$refs.frame.querySelector('#uv_selection_outline')};
                 return sample;
             } finally {
                 Object.defineProperty(uv, 'mappable_elements', descriptor);
@@ -103,7 +231,9 @@ export async function runVueSmoke(evaluate, until) {
             await Vue.nextTick();
         }
         window.vueProbe = {dest, group, panel, uv, cubes, list, row, rows, initialRow, input, initialHeight,
-            uvRender, hooks, tree, originalIcon, rowRender, measure, measureUV, custom, originalIsolation};
+            uvRender, hooks, tree, originalIcon, rowRender, measure, measureUV, custom, originalIsolation,
+            paintOverlayReference: window.vueProbePaintOverlayReference};
+        delete window.vueProbePaintOverlayReference;
         return result;
     });
     await evaluate('BarItems.mcmo_optimize_model.click()');
@@ -123,6 +253,18 @@ export async function runVueSmoke(evaluate, until) {
         assert.deepEqual(sample.uv.swap, [600, 240, true]);
         assert.deepEqual(sample.uv.locked, [594, 234, true]);
         assert.deepEqual(sample.uv.selectedOnly, [240, 240, false]);
+    }
+    assert.equal(native.uv.paintOverlay.faces, 1536, JSON.stringify(native.uv.paintOverlay));
+    assert.equal(native.uv.paintOverlay.hasCanvas, false);
+    assert.equal(optimized.uv.paintOverlay.faces, 240, JSON.stringify(optimized.uv.paintOverlay));
+    assert.equal(optimized.uv.paintOverlay.canvasFaces, 1296, JSON.stringify(optimized.uv.paintOverlay));
+    assert.ok(optimized.uv.paintOverlay.hasCanvas && optimized.uv.paintOverlay.selectionOutline &&
+        optimized.uv.paintOverlay.textureWrapper && optimized.uv.paintOverlay.overlayToggle, JSON.stringify(optimized.uv.paintOverlay));
+    // Keep the CSS-vs-Canvas raster comparison diagnostic. Fractional device
+    // edges can differ even when the same face rectangles are covered.
+    assert.ok(optimized.uv.paintOverlay.pixels?.painted > 0, JSON.stringify(optimized.uv.paintOverlay));
+    for (const sample of [native, optimized]) {
+        assert.deepEqual(sample.uv.paintOverlayOff, {faces: 0, hasCanvas: false, selectionOutline: true});
     }
     assert.ok(native.list.icons >= 2000 && optimized.list.icons <= 2, JSON.stringify({native, optimized}));
     assert.ok(native.list.selectChecks >= 3000 && optimized.list.selectChecks <= 3);
@@ -295,6 +437,18 @@ export async function runVueSmoke(evaluate, until) {
         ['start', 'end', 'change'].every((type, i) =>
             (Preview.selected.controls._listeners?.[type]?.length ?? 0) === ${JSON.stringify(actions.controlListeners)}[i])`),
         'resume converting rows after camera cancellation');
+    const overlayCleanupReady = await run(async () => {
+        const {uv, cubes} = vueProbe;
+        uv.all_elements = cubes.slice(0, 256);
+        uv.elements = cubes.slice(0, 40);
+        uv.display_uv = 'all_elements';
+        uv.mode = 'paint';
+        uv.uv_overlay = true;
+        uv.texture = 0;
+        await Vue.nextTick();
+        return !!uv.$refs.frame.querySelector('.mcmo-uv-background');
+    });
+    assert.equal(overlayCleanupReady, true, 'paint overlay canvas did not mount before cleanup');
     await evaluate('BarItems.mcmo_restore_model.click()');
     await until(() => evaluate('!window.__mcmo_api.isEnabled()'), 'Vue restore');
     const restored = await run(async () => {
@@ -302,6 +456,7 @@ export async function runVueSmoke(evaluate, until) {
         const {tree, hooks, uv, uvRender, rows, rowRender} = vueProbe;
         const result = vueProbe.list.style.isolation === vueProbe.originalIsolation &&
             tree.options.beforeMount === hooks && uv.$options.render === uvRender &&
+            !uv.$el.querySelector('.mcmo-uv-background') &&
             rows().every(r => r.$options.render === rowRender && r.$children.length >= 2 && !('mcmoRowSelected' in r));
         delete window.vueProbe;
         return result;

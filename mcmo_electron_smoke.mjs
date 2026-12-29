@@ -11,12 +11,14 @@ import { parseArgs } from 'node:util';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const {values} = parseArgs({options: {
-    source: {type: 'string', default: '.'},
-    headless: {type: 'boolean'}, 'merged-only': {type: 'boolean'}
+    source: {type: 'string', default: '.'}, 'load-optimizer': {type: 'boolean'},
+    headless: {type: 'boolean'}, 'merged-only': {type: 'boolean'}, 'paint-vue-only': {type: 'boolean'}
 }});
+assert.ok(!values['merged-only'] || !values['load-optimizer'], 'Choose one smoke suite');
+assert.ok(!values['paint-vue-only'] || !values['load-optimizer'], 'Paint/Vue smoke requires MCMO');
 const bb = resolve(root, values.source);
 const pkg = JSON.parse(readFileSync(join(bb, 'package.json'), 'utf8'));
-const plugin = join(root, 'multi_cube_mesh_optimizer.js');
+const plugin = join(root, values['load-optimizer'] ? 'model_load_optimizer.js' : 'multi_cube_mesh_optimizer.js');
 const executable = process.platform === 'win32' ? 'electron.exe' : 'electron';
 const electron = join(bb, 'node_modules', 'electron', 'dist', executable);
 assert.ok(existsSync(electron), 'Missing Electron runtime for ' + bb);
@@ -137,10 +139,30 @@ async function runSmoke() {
         assert.match(status.webgl, /^WebGL/);
         console.log('Headless', pkg.version, 'hidden and unfocused', JSON.stringify(status));
     }
+    if (values['load-optimizer']) {
+        const {runLoadSmoke} = await import('./tests/model_load_optimizer_smoke.mjs');
+        const version = await evaluate('Blockbench.version');
+        assert.equal(version, pkg.version);
+        console.log('Model Load Optimizer', version, JSON.stringify(await runLoadSmoke(evaluate, until, plugin)));
+        const {runLoadThumbnailSmoke} = await import('./tests/model_load_thumbnail_smoke.mjs');
+        console.log('Model Load Thumbnail', version, JSON.stringify(await runLoadThumbnailSmoke(evaluate, plugin)));
+        const {runLoadUVSmoke} = await import('./tests/model_load_uv_smoke.mjs');
+        console.log('Model Load UV', version, JSON.stringify(await runLoadUVSmoke(evaluate, plugin)));
+        const {runLoadTextureSmoke} = await import('./tests/model_load_texture_smoke.mjs');
+        console.log('Model Load Texture', version, JSON.stringify(await runLoadTextureSmoke(evaluate, plugin)));
+        return;
+    }
     await evaluate("new Plugin().loadFromFile({path: " + JSON.stringify(plugin) + "}, false)");
     const loaded = await evaluate("({version: Blockbench.version, plugin: !!window.__mcmo_api, errors: (window.ErrorLog || []).slice()})");
     assert.equal(loaded.version, pkg.version);
     assert.equal(loaded.plugin, true, 'Plugin must run its onload handler');
+    if (values['paint-vue-only']) {
+        const {runPaintUVOverlaySmoke} = await import('./tests/mcmo_vue_smoke.mjs');
+        console.log('Paint UV overlay', JSON.stringify(await runPaintUVOverlaySmoke(evaluate, until)));
+        const {runPaintModeSmoke} = await import('./tests/mcmo_paint_mode_smoke.mjs');
+        console.log('Paint mode', JSON.stringify(await runPaintModeSmoke(evaluate, until)));
+        return;
+    }
     const waitForSchedule = (check, label) => until(async () => {
         if (!values.headless && await evaluate('document.hidden')) await request('Page.bringToFront');
         return check();

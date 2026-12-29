@@ -6,7 +6,7 @@
     'use strict';
 
     const PLUGIN_ID = 'multi_cube_mesh_optimizer';
-    const VERSION = '2.0-Preview';
+    const VERSION = '2.1';
     const enabledProjects = new WeakSet();
     const listeners = [];
     const bufferListeners = [];
@@ -2702,6 +2702,121 @@
         return grid;
     }
 
+    // Project mode activation refreshes every UV even when its pixel grid
+    // has not changed. Keep those native lines and their event notification,
+    // avoiding another large temporary vertex array for a dense texture.
+    function installPixelGridReuse() {
+        if (typeof CubeFace !== 'function') return;
+        const controller = Cube.preview_controller;
+        const own = Object.getOwnPropertyDescriptor(controller, 'updatePixelGrid');
+        const original = own?.value;
+        const code = typeof original === 'function' && Function.prototype.toString.call(original);
+        const stretched = Cube.prototype.isStretched;
+        const stretchCode = typeof stretched === 'function' && Function.prototype.toString.call(stretched).replace(/\s+/g, '');
+        const getTexture = CubeFace.prototype.getTexture;
+        const textureCode = typeof getTexture === 'function' && Function.prototype.toString.call(getTexture);
+        const uvSize = Object.getOwnPropertyDescriptor(CubeFace.prototype, 'uv_size')?.get;
+        if (!own?.writable || !code || !['.grid_box', '.uv_width', '.frameCount', 'Float32BufferAttribute',
+            'LineSegments', 'update_painting_grid'].every(part => code.includes(part)) ||
+            !/^isStretched\(\)\{return!this\.stretch\.allEqual\(1\);?\}$/.test(stretchCode) ||
+            !textureCode?.includes('Format.single_texture') || !textureCode.includes('this.texture') ||
+            !uvSize) return;
+        const getUVSize = Function.prototype.toString.call(uvSize).replace(/\s+/g, '');
+        if (!/^getuv_size\(\)\{return\[this\.uv\[2\]-this\.uv\[0\],this\.uv\[3\]-this\.uv\[1\]\];?\}$/.test(getUVSize)) return;
+        const allEqual = Array.prototype.allEqual;
+        const dispatch = controller.dispatchEvent;
+        const textureHooks = new WeakMap();
+        let entries = new WeakMap();
+        const same = (a, b) => a.length === b.length && a.every((value, i) => Object.is(value, b[i]));
+        function inactiveTextureHooks(cube) {
+            const hooks = Blockbench.events?.get_face_texture;
+            if (!hooks?.length) return true;
+            if (cube.scope) return false;
+            return hooks.every(callback => {
+                if (typeof callback !== 'function') return false;
+                if (!textureHooks.has(callback)) {
+                    // 5.2 installs the attachable texture hook globally. Its
+                    // body has no effect for an element without a scope.
+                    const body = Function.prototype.toString.call(callback).replace(/[\s;]/g, '');
+                    textureHooks.set(callback, /^\(?([\w$]+)\)?=>\{if\(Project\.multi_file_ruleset==[\w$]+\.id&&\1\.element\?\.scope\)\{let([\w$]+)=Texture\.all\.find\(([\w$]+)=>\3\.scope==\1\.element\.scope\)if\(\2\)return\2\}\}$/.test(body));
+                }
+                return textureHooks.get(callback);
+            });
+        }
+        function signature(cube) {
+            // Inflation and stretching may use custom deformation helpers.
+            // The common uninflated path has no dependency on those helpers.
+            if (Object.getPrototypeOf(cube) !== Cube.prototype || cube.preview_controller !== controller ||
+                cube.visibility === false || cube.inflate !== 0 || cube.isStretched !== stretched ||
+                Array.prototype.allEqual !== allEqual ||
+                ![cube.from, cube.to, cube.origin, cube.stretch].every(v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite)) ||
+                cube.stretch.some(value => value !== 1) || cube.isStretched() ||
+                Object.getOwnPropertyDescriptor(CubeFace.prototype, 'uv_size')?.get !== uvSize ||
+                controller.dispatchEvent !== dispatch || Object.hasOwn(controller, 'dispatchEvent') ||
+                controller.events?.update_painting_grid?.some(callback => callback !== markCubeDirty) ||
+                !inactiveTextureHooks(cube)) return;
+            const paint = !!(Modes.paint && settings.painting_grid.value);
+            const edit = !!(Modes.edit && settings.pixel_grid.value);
+            if (!paint && !edit) return;
+            const color = Canvas.gizmo_colors?.grid;
+            if (!color?.isColor) return;
+            const values = [cube.mesh, cube.visibility, cube.inflate, ...cube.from, ...cube.to, ...cube.origin,
+                ...cube.stretch, paint, edit, color.r, color.g, color.b];
+            for (const name of ['north', 'south', 'west', 'east', 'down', 'up']) {
+                const face = cube.faces[name];
+                if (!face || Object.getPrototypeOf(face) !== CubeFace.prototype || face.getTexture !== getTexture ||
+                    Object.hasOwn(face, 'uv_size') || !Array.isArray(face.uv) || face.uv.length !== 4 ||
+                    !face.uv.every(Number.isFinite)) return;
+                const texture = face.getTexture();
+                values.push(face, face.texture, face.rotation, ...face.uv, texture);
+                if (texture) {
+                    if (!(texture instanceof Texture)) return;
+                    values.push(texture.uv_width, texture.uv_height, texture.width, texture.height, texture.frameCount);
+                }
+            }
+            return values;
+        }
+        function updatePixelGrid(cube) {
+            if (this !== controller || arguments.length !== 1 || !(cube instanceof Cube) ||
+                !enabledProjects.has(getMCMOProjectKey())) {
+                // A subsequent native edit may dispose or replace the grid
+                // after optimization was disabled on this still-open model.
+                entries.delete(cube);
+                return original.apply(this, arguments);
+            }
+            const values = signature(cube);
+            const mesh = cube.mesh, grid = mesh && stockPaintGrid(mesh), entry = entries.get(cube);
+            const position = grid?.geometry.attributes.position;
+            if (values && entry && grid === entry.grid && grid.geometry === entry.geometry &&
+                position === entry.position && position.version === entry.version && position.array === entry.array &&
+                grid.material === entry.material && grid.material.version === entry.materialVersion &&
+                grid.visible === entry.visible && grid.layers.mask === entry.mask &&
+                grid.material.visible === entry.materialVisible &&
+                grid.material.color.r === entry.red && grid.material.color.g === entry.green && grid.material.color.b === entry.blue &&
+                same(values, entry.values)) {
+                this.dispatchEvent('update_painting_grid', {element: cube});
+                return;
+            }
+            entries.delete(cube);
+            const result = original.apply(this, arguments);
+            const next = values && stockPaintGrid(cube.mesh);
+            if (next) {
+                const attribute = next.geometry.attributes.position;
+                entries.set(cube, {values, grid: next, geometry: next.geometry, position: attribute,
+                    version: attribute.version, array: attribute.array, material: next.material,
+                    materialVersion: next.material.version, visible: next.visible, mask: next.layers.mask,
+                    materialVisible: next.material.visible, red: next.material.color.r,
+                    green: next.material.color.g, blue: next.material.color.b});
+            }
+            return result;
+        }
+        Object.defineProperty(controller, 'updatePixelGrid', {...own, value: updatePixelGrid});
+        listeners.push(() => {
+            if (controller.updatePixelGrid === updatePixelGrid) Object.defineProperty(controller, 'updatePixelGrid', own);
+            entries = new WeakMap();
+        });
+    }
+
     // Roughly 12 MiB of extra positions per render cache. Dense textures
     // can create far more grid vertices than Cube vertices.
     const paintGridVertexBudget = 1 << 20;
@@ -2903,20 +3018,40 @@
 // ---- model.js ----
     // Three r129 sorts translucent meshes by object depth. Only binary
     // alpha maps can use ordinary pages without an ordered index stream.
+    const binaryAlphaCache = new WeakMap();
     function hasBinaryAlpha(map, image = map?.image) {
         if (!image || !image.width || !image.height || map.magFilter !== THREE.NearestFilter ||
             map.minFilter !== THREE.NearestFilter) return false;
         try {
             const ctx = image.getContext && image.getContext('2d');
             if (!ctx) return false;
+            const nativeRead = typeof CanvasRenderingContext2D !== 'undefined' &&
+                ctx.getImageData === CanvasRenderingContext2D.prototype.getImageData &&
+                Function.prototype.toString.call(ctx.getImageData).includes('[native code]');
+            const cached = nativeRead && binaryAlphaCache.get(map);
+            if (cached && cached.version === map.version && cached.image === image &&
+                cached.width === image.width && cached.height === image.height &&
+                cached.magFilter === map.magFilter && cached.minFilter === map.minFilter && cached.context === ctx) {
+                return cached.binary;
+            }
+            const version = map.version, width = image.width, height = image.height;
+            let binary = true;
             const rows = Math.max(1, Math.floor(262144 / image.width));
             for (let y = 0; y < image.height; y += rows) {
                 const pixels = ctx.getImageData(0, y, image.width, Math.min(rows, image.height - y)).data;
                 for (let i = 3; i < pixels.length; i += 4) {
-                    if (pixels[i] !== 0 && pixels[i] !== 255) return false;
+                    if (pixels[i] !== 0 && pixels[i] !== 255) {
+                        binary = false;
+                        break;
+                    }
                 }
+                if (!binary) break;
             }
-            return true;
+            if (nativeRead && version === map.version && width === image.width && height === image.height) {
+                binaryAlphaCache.set(map, {version, image, width, height, context: ctx,
+                    magFilter: map.magFilter, minFilter: map.minFilter, binary});
+            }
+            return binary;
         } catch {
             return false;
         }
@@ -3180,6 +3315,10 @@
         }
 
         needsNative(cube, mesh) {
+            // During a viewport paint stroke, retain only the Cube whose
+            // native hit is currently receiving the stroke. Other paint
+            // Cubes keep using their cached VBO pages.
+            if (this.workspace === 'paint' && cube === paintNativeTarget) return true;
             if (this.modeSelection) {
                 const line = mesh.outline;
                 if (line?.visible && (line.parent !== mesh || !stockControlNode(line) ||
@@ -6891,6 +7030,108 @@
     let previewScheduler = null;
     let cameraStats = null;
     let editStats = null;
+    let paintNativeTarget = null;
+
+    function setPaintNativeTarget(element) {
+        const next = state.enabled && Modes.paint && Project === activeProject &&
+            element instanceof Cube && element.mesh ? element : null;
+        if (next === paintNativeTarget) return;
+        const previous = paintNativeTarget;
+        paintNativeTarget = next;
+        for (const {cache} of renderers.values()) {
+            if (!cache || cache.project !== Project || cache.workspace !== 'paint' || cache.rebuild) continue;
+            if (previous && cache.records.has(previous)) cache.dirty.add(previous);
+            if (next && cache.records.has(next)) cache.dirty.add(next);
+        }
+        previewScheduler?.wake();
+    }
+
+    function installPaintLocalRestore() {
+        if (typeof Painter !== 'object' || !Painter) return;
+        const cleanup = [];
+        let active = false;
+        const compact = fn => typeof fn === 'function' ? Function.prototype.toString.call(fn).replace(/\s+/g, '') : '';
+
+        function patchMethod(key, accepts, after) {
+            const descriptor = Object.getOwnPropertyDescriptor(Painter, key);
+            const original = descriptor?.value;
+            if (!descriptor?.writable || typeof original !== 'function' || !accepts(compact(original))) return false;
+            function wrapped() {
+                let result, succeeded = false;
+                try {
+                    result = original.apply(this, arguments);
+                    succeeded = true;
+                    return result;
+                } finally {
+                    safe(() => after(succeeded, result, arguments));
+                }
+            }
+            Object.defineProperty(Painter, key, {...descriptor, value: wrapped});
+            cleanup.push(() => {
+                if (Painter[key] === wrapped) Object.defineProperty(Painter, key, descriptor);
+            });
+            return true;
+        }
+
+        const started = patchMethod('startPaintToolCanvas', code =>
+            code.includes('getCanvasToolPixelCoords(') && code.includes('startPaintTool('), succeeded => {
+                const element = Painter.current?.element;
+                active = succeeded && !Painter.paint_stroke_canceled && !!Undo.current_save &&
+                    element instanceof Cube && element.faces?.[Painter.current.face];
+                setPaintNativeTarget(active ? element : null);
+            });
+        const moved = patchMethod('movePaintToolCanvas', code =>
+            code.includes('getCanvasToolPixelCoords(') && code.includes('movePaintTool('), succeeded => {
+                if (!active) return;
+                if (!succeeded || !Undo.current_save || Painter.paint_stroke_canceled) {
+                    active = false;
+                    setPaintNativeTarget(null);
+                    return;
+                }
+                const element = Painter.current?.element;
+                setPaintNativeTarget(element instanceof Cube && element.faces?.[Painter.current.face] ? element : null);
+            });
+        const stopped = patchMethod('stopPaintTool', code =>
+            code.includes('Undo.finishEdit(') && code.includes('updateChangesAfterEdit('), () => {
+                if (!active) return;
+                active = false;
+                setPaintNativeTarget(null);
+            });
+
+        if (!(started && moved && stopped)) {
+            active = false;
+            setPaintNativeTarget(null);
+            while (cleanup.length) cleanup.pop()();
+            return;
+        }
+        function cancelStroke() {
+            if (!active) return;
+            active = false;
+            try {
+                // Blockbench registers pointerup for paint strokes, but a
+                // pointercancel or window blur may omit that native stop.
+                // Finish through its own cleanup path before releasing the
+                // local native Mesh route.
+                safe(() => Painter.stopPaintToolCanvas());
+            } finally {
+                setPaintNativeTarget(null);
+            }
+        }
+        function hidden() {
+            if (document.hidden) cancelStroke();
+        }
+        document.addEventListener('pointercancel', cancelStroke, true);
+        document.addEventListener('visibilitychange', hidden);
+        window.addEventListener('blur', cancelStroke);
+        bufferListeners.push(() => {
+            cancelStroke();
+            document.removeEventListener('pointercancel', cancelStroke, true);
+            document.removeEventListener('visibilitychange', hidden);
+            window.removeEventListener('blur', cancelStroke);
+            setPaintNativeTarget(null);
+            while (cleanup.length) cleanup.pop()();
+        });
+    }
 
     // At very high submission rates Chromium can collect many fast draws
     // and block a later WebGL call for several milliseconds. Only flush
@@ -6972,20 +7213,22 @@
             // Slider input may only submit the current cache. Let the normal
             // preview handle changed layout and any required rebuild.
             if (scaleBulk) return;
-            const next = new ModelBuffers(Project, scene, binding.renderer);
-            if (next.merged && cache?.merged && next.workspace === cache.workspace && next.project === cache.project) {
-                Object.assign(next.merged, cache.merged);
+            const merged = cache?.merged && cache.workspace === Mode.selected?.id && cache.project === Project
+                ? {bodyBuilds: cache.merged.bodyBuilds, outlineBuilds: cache.merged.outlineBuilds} : null;
+            // The old cache has already failed validation and cannot render
+            // this view. Free it before allocating another full set of pages.
+            if (cache) {
+                releaseBuffers(binding);
+                cache = null;
             }
+            const next = new ModelBuffers(Project, scene, binding.renderer);
+            if (next.merged && merged) Object.assign(next.merged, merged);
             try {
                 next.build();
                 if (!next.prepare()) throw new Error('Model changed during VBO build');
             } catch (error) {
                 next.dispose();
                 throw error;
-            }
-            if (cache) {
-                cancelScaleDraw(binding);
-                cache.dispose();
             }
             binding.cache = cache = next;
         }
@@ -7169,6 +7412,7 @@
             batches: cache ? cache.drawCount ?? cache.pages.size : 0,
             bufferPages: cache?.pages.size || 0,
             views: renderers.size,
+            vuePanels: typeof panelCleanup === 'function',
             scheduler: previewScheduler ? {...previewScheduler.stats, ...cameraStats} : null,
             camera: cameraStats ? {...cameraStats} : null,
             hover: hoverSession ? {...hoverSession.stats} : null
@@ -7329,6 +7573,7 @@
                 if (cache?.workspace === 'animate' && !cache.rebuild) cache.animatedFrame = true;
             }
         });
+        installPaintLocalRestore();
         on(Blockbench, 'undo redo', replayEdit);
         on(Blockbench, 'select_mode change_view_mode', markBuffersStale);
         const visibilityChanged = event => {
@@ -9042,6 +9287,19 @@
     // These optimizations only apply to the stock Vue 2 templates. Never
     // replace Vue.prototype, freeze model data, or suspend the render watcher.
     let panelCleanup = null;
+    let outlinerSwitchHeld = false;
+    const outlinerRowSchedulers = new Set();
+
+    // Project selection can replace thousands of keyed rows in one Vue tick.
+    // Keep newly mounted rows native while the first model frame is settling.
+    // This changes only MCMO's row conversion timing and leaves Blockbench's
+    // tree, hit testing, search and drag implementation intact.
+    function setOutlinerSwitchHeld(held) {
+        outlinerSwitchHeld = !!held;
+        if (!outlinerSwitchHeld) {
+            for (const schedule of outlinerRowSchedulers) safe(schedule);
+        }
+    }
 
     // Use Blockbench's own UV-to-pixel conversion, margins and native boxes.
     // Filter the template input only. Selection, undo and dragging still use
@@ -9071,6 +9329,123 @@
             (x1 < bounds.x0 || y1 < bounds.y0 || x0 > bounds.x1 || y0 > bounds.y1);
     }
 
+    // In the native "all elements" view unselected per-face rectangles are
+    // pointer-events:none. A project change can otherwise allocate six Vue
+    // nodes, styles and three listeners per Cube, all in the same tick.
+    function createUVBackground(vm) {
+        let canvas, ctx;
+        function clear() {
+            if (!canvas) return;
+            canvas.remove();
+            canvas.width = canvas.height = 0;
+            canvas = ctx = null;
+        }
+        function paint(input, view, bounds) {
+            const frame = vm.$refs.frame;
+            const paintOverlay = vm.mode === 'paint' && vm.uv_overlay;
+            const allElements = !paintOverlay && vm.display_uv === 'all_elements';
+            if (input.length < 128 || !frame?.isConnected || (!paintOverlay && !allElements) ||
+                (!paintOverlay && (!input.every(c => c?.constructor === Cube && !c.box_uv) ||
+                    !input.some(c => !view.includes(c))))) return;
+            const scale = parseFloat(vm.toPixels(1));
+            if (!(scale > 0 && Number.isFinite(scale) && vm.inner_width > 0 && vm.inner_height > 0)) return;
+            // Only allocate the visible region plus the same scroll margin
+            // as the normal face filter. Never allocate a zoom-sized bitmap.
+            const x = bounds ? Math.max(-2, Math.floor(bounds.x0 * scale)) : -2;
+            const y = bounds ? Math.max(-2, Math.floor(bounds.y0 * scale)) : -2;
+            const right = bounds ? Math.min(vm.inner_width + 2, bounds.x1 * scale) : vm.inner_width + 2;
+            const bottom = bounds ? Math.min(vm.inner_height + 2, bounds.y1 * scale) : vm.inner_height + 2;
+            const w = Math.ceil(right - x), h = Math.ceil(bottom - y);
+            if (!(w > 0 && h > 0)) return;
+            const dpr = Math.min(window.devicePixelRatio || 1, 2048 / Math.max(w, h), Math.sqrt(1048576 / (w * h)));
+            const width = Math.floor(w * dpr), height = Math.floor(h * dpr);
+            if (!width || !height) return;
+            if (!canvas) {
+                canvas = document.createElement('canvas');
+                canvas.className = 'mcmo-uv-background';
+                Object.assign(canvas.style, {position: 'absolute', pointerEvents: 'none', zIndex: '1'});
+                ctx = canvas.getContext('2d');
+            }
+            if (!ctx || ctx.isContextLost?.()) return;
+            const css = getComputedStyle(frame);
+            const fill = css.getPropertyValue('--color-uv-background').trim();
+            const border = css.getPropertyValue('--color-text').trim();
+            const line = parseFloat(css.getPropertyValue('--uv-line-width'));
+            if (!fill || !border || !(line > 0)) return;
+            if (canvas.width !== width) canvas.width = width;
+            if (canvas.height !== height) canvas.height = height;
+            Object.assign(canvas.style, {left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px'});
+            ctx.setTransform(width / w, 0, 0, height / h, -x * width / w, -y * height / h);
+            ctx.clearRect(x, y, w, h);
+            ctx.fillStyle = fill;
+            ctx.strokeStyle = border;
+            ctx.lineWidth = line;
+            // Consecutive identical UVs can cover an entire atlas. Composite
+            // them once to avoid trading thousands of nodes for GPU overdraw.
+            const rgba = ctx.fillStyle.match(/^rgba\((.+),\s*([\d.]+)\)$/);
+            let left, top, rw, rh, repeats = 0, count = 0;
+            function flush() {
+                if (!repeats) return;
+                if (rgba && repeats > 1) {
+                    ctx.fillStyle = 'rgba(' + rgba[1] + ',' + (1 - (1 - Number(rgba[2])) ** repeats) + ')';
+                }
+                ctx.fillRect(left, top, rw, rh);
+                if (rgba && repeats > 1) ctx.fillStyle = fill;
+                ctx.strokeRect(left + line / 2, top + line / 2, rw - line, rh - line);
+            }
+            const native = [];
+            for (const cube of input) {
+                if (cube?.constructor !== Cube || cube.box_uv || view.includes(cube)) {
+                    native.push(cube);
+                    continue;
+                }
+                let standardPaintFaces = true;
+                if (paintOverlay) {
+                    for (const key in cube.faces) {
+                        const face = cube.faces[key];
+                        if (face?.constructor !== CubeFace || face.getTexture !== CubeFace.prototype.getTexture ||
+                            !Array.isArray(face.uv) || face.uv.length !== 4 || !face.uv.every(Number.isFinite)) {
+                            standardPaintFaces = false;
+                            break;
+                        }
+                    }
+                }
+                // Paint mode shows every mapped face only as a wireframe.
+                // Keep selected faces in Vue so their extra selection outline
+                // and any custom face behavior stay native.
+                if (paintOverlay && (!standardPaintFaces ||
+                    (typeof cube.getTypeBehavior === 'function' && !cube.getTypeBehavior('cube_faces')))) {
+                    native.push(cube);
+                    continue;
+                }
+                for (const key in cube.faces) {
+                    const face = cube.faces[key];
+                    if (!face || !view.visible(face) ||
+                        !(face.getTexture() == vm.texture || vm.texture == 0) || face.texture === null) continue;
+                    const [u, v, u2, v2] = face.uv;
+                    const l = Math.min(u, u2) * scale - 1, t = Math.min(v, v2) * scale - 1;
+                    const a = Math.abs(u2 - u) * scale + 2, b = Math.abs(v2 - v) * scale + 2;
+                    // Preserve native scroll extents for out-of-atlas UVs.
+                    if (!(l >= -1 && t >= -1 && l + a <= vm.inner_width + 1.001 && t + b <= vm.inner_height + 1.001)) return;
+                    count++;
+                    if (l === left && t === top && a === rw && b === rh) {
+                        repeats++;
+                    } else {
+                        flush();
+                        left = l; top = t; rw = Math.max(a, line * 2); rh = Math.max(b, line * 2);
+                        repeats = 1;
+                    }
+                }
+            }
+            flush();
+            if (!count) return;
+            canvas.dataset.faces = String(count);
+            if (canvas.parentNode !== frame) frame.appendChild(canvas);
+            return native;
+        }
+        return {paint, clear};
+    }
+
     function patchUVSelection(vm) {
         const options = vm?.$options;
         const template = options?.template;
@@ -9090,6 +9465,7 @@
         const canStack = typeof CSS !== 'undefined' &&
             CSS.supports('color', 'rgb(from red r g b / calc(1 - pow(1 - alpha, 2)))');
         let frame, bounds;
+        const background = createUVBackground(vm);
         const view = {
             includes(element) {
                 if (!frame.selected) frame.selected = vm.mappable_element_set || new Set(vm.mappable_elements);
@@ -9102,6 +9478,11 @@
             },
             items() {
                 const input = vm.getDisplayedUVElements();
+                const foreground = background.paint(input, view, bounds);
+                if (foreground) {
+                    frame.painted = true;
+                    return foreground;
+                }
                 const output = [];
                 const all = vm.display_uv === 'all_elements';
                 let previous;
@@ -9145,8 +9526,11 @@
             }
         };
         function render(h) {
-            if (vm.mcmoUV !== view || vm.mode !== 'uv' || !state.settings.uv_panel_enabled_when_optimized) {
+            const paintOverlay = vm.mode === 'paint' && vm.uv_overlay;
+            if (vm.mcmoUV !== view || (vm.mode !== 'uv' && !paintOverlay) ||
+                !state.settings.uv_panel_enabled_when_optimized) {
                 bounds = null;
+                background.clear();
                 return original.call(this, h);
             }
             frame = {boxes: new Map(), selected: null};
@@ -9154,6 +9538,7 @@
             try {
                 return compiled.render.call(this, h);
             } finally {
+                if (!frame.painted) background.clear();
                 frame = null;
             }
         }
@@ -9168,6 +9553,7 @@
         options.render = render;
         vm.$forceUpdate();
         return () => {
+            background.clear();
             root.removeEventListener('scroll', onScroll, true);
             if (options.render === render) options.render = original;
             if (vm.mcmoUV === view) delete vm.mcmoUV;
@@ -9391,7 +9777,12 @@
         // Newly opened groups and newly created Cubes take the short path on
         // first mount. Convert already mounted rows in bounded batches.
         function beforeMount() {
-            if (!disposed) attach(this);
+            if (disposed) return;
+            if (outlinerSwitchHeld) {
+                pending.push(this);
+                return;
+            }
+            attach(this);
         }
         const hooks = Tree.options.beforeMount;
         const installed = (hooks || []).concat(beforeMount);
@@ -9423,10 +9814,15 @@
             frame = requestAnimationFrame(updateBatch);
             timer = setTimeout(updateBatch, 50);
         }
+        const wakeAfterSwitch = () => {
+            quietAfter = performance.now() + 100;
+            scheduleBatch();
+        };
+        outlinerRowSchedulers.add(wakeAfterSwitch);
         function updateBatch() {
             if (disposed) return;
             cancelBatch();
-            if (cameraHeld) return;
+            if (cameraHeld || outlinerSwitchHeld) return;
             // Lines in the queue are still native and can respond to clicks.
             // Defer only MCMO's conversion while the user moves a camera.
             if (performance.now() < quietAfter) {
@@ -9464,6 +9860,7 @@
         }
         return () => {
             disposed = true;
+            outlinerRowSchedulers.delete(wakeAfterSwitch);
             cancelBatch();
             stopCamera?.();
             stopCamera = null;
@@ -10833,7 +11230,94 @@
         }
     }
 
-    function deactivateProject() {
+    let projectTransition = null;
+    let retainedProjectPanels = false;
+
+    // Hold the Outliner root watcher through the first target frame. Native
+    // ModelProject.select() still updates the active project synchronously,
+    // while Vue applies the keyed tree only after the viewport is responsive.
+    function deferOutlinerSwitch() {
+        const vm = typeof Panels !== 'undefined' && Panels.outliner?.inside_vue;
+        const watcher = vm?._watcher;
+        const panel = vm?.$el;
+        if (!vm || !watcher || !panel?.isConnected || typeof watcher.update !== 'function' ||
+            typeof watcher.run !== 'function' || watcher.vm !== vm || watcher.lazy || watcher.sync) return null;
+        const update = watcher.update, run = watcher.run;
+        const updateDescriptor = Object.getOwnPropertyDescriptor(watcher, 'update');
+        const runDescriptor = Object.getOwnPropertyDescriptor(watcher, 'run');
+        if (updateDescriptor ? !updateDescriptor.writable : !Object.isExtensible(watcher)) return null;
+        if (runDescriptor ? !runDescriptor.writable : !Object.isExtensible(watcher)) return null;
+        let active = true, dirty = false, project = null, raf = null, timer = null, deadline = null, token;
+        const inert = panel.inert;
+        const ariaBusy = panel.getAttribute('aria-busy');
+        const state = {
+            loaded(value) {
+                project = value;
+                // A native target may not emit the optimized preview frame.
+                // Keep input blocked only briefly there, while optimized
+                // targets retain the longer first-frame safety window.
+                if (!enabledProjects.has(value) && deadline != null) {
+                    clearTimeout(deadline);
+                    deadline = setTimeout(state.release, 100);
+                }
+            },
+            release() {
+                if (!active) return;
+                active = false;
+                token?.delete();
+                if (raf != null) cancelAnimationFrame(raf);
+                if (timer != null) clearTimeout(timer);
+                if (deadline != null) clearTimeout(deadline);
+                if (watcher.update === blockedUpdate) {
+                    if (updateDescriptor) Object.defineProperty(watcher, 'update', updateDescriptor);
+                    else delete watcher.update;
+                }
+                if (watcher.run === blockedRun) {
+                    if (runDescriptor) Object.defineProperty(watcher, 'run', runDescriptor);
+                    else delete watcher.run;
+                }
+                if (dirty && watcher.active && !vm._isDestroyed) update.call(watcher);
+                Vue.nextTick(() => {
+                    setOutlinerSwitchHeld(false);
+                    panel.inert = inert;
+                    if (ariaBusy == null) panel.removeAttribute('aria-busy');
+                    else panel.setAttribute('aria-busy', ariaBusy);
+                });
+            }
+        };
+        function blockedUpdate() {
+            if (this !== watcher || !active) return update.apply(this, arguments);
+            dirty = true;
+        }
+        function blockedRun() {
+            if (this !== watcher || !active) return run.apply(this, arguments);
+            dirty = true;
+        }
+        Object.defineProperty(watcher, 'update', updateDescriptor
+            ? {...updateDescriptor, value: blockedUpdate}
+            : {value: blockedUpdate, writable: true, configurable: true});
+        Object.defineProperty(watcher, 'run', runDescriptor
+            ? {...runDescriptor, value: blockedRun}
+            : {value: blockedRun, writable: true, configurable: true});
+        panel.inert = true;
+        panel.setAttribute('aria-busy', 'true');
+        setOutlinerSwitchHeld(true);
+        token = Blockbench.on('render_frame', () => {
+            // select() may synchronously render the target before it returns.
+            // Do not release until loaded() arms this transition after select.
+            if (!project) return;
+            if (Project !== project) return state.release();
+            if (raf != null) return;
+            raf = requestAnimationFrame(() => {
+                raf = null;
+                timer = setTimeout(() => { timer = null; state.release(); }, 0);
+            });
+        });
+        deadline = setTimeout(state.release, 1500);
+        return state;
+    }
+
+    function deactivateProject(keepPanels = false) {
         transformPress = null;
         cancelMCMOCommand();
         state.enabled = false;
@@ -10846,9 +11330,69 @@
         for (const dispose of bufferListeners.splice(0)) safe(dispose);
         for (const binding of renderers.values()) uninstallPreviewRenderer(binding);
         state.last_cube_count = state.last_chunk_count = 0;
-        syncVuePanels();
-        syncTimeline();
-        syncUVPanel();
+        retainedProjectPanels = keepPanels;
+        if (!keepPanels) {
+            syncVuePanels();
+            syncTimeline();
+            syncUVPanel();
+        }
+    }
+
+    // The panel components are shared by all project tabs. Retain their
+    // patches only across one synchronous switch to another optimized tab,
+    // before Vue can flush an intermediate native rendering of every row.
+    function installProjectTransitions() {
+        if (typeof ModelProject !== 'function') return;
+        const proto = ModelProject.prototype;
+        const own = Object.getOwnPropertyDescriptor(proto, 'select');
+        const original = own?.value;
+        if (!own?.writable || typeof original !== 'function') return;
+        function select() {
+            const activeOptimization = state.enabled && activeProject === getMCMOProjectKey();
+            const retainedPanels = retainedProjectPanels && ModelProject.all.includes(this);
+            if (!(this instanceof ModelProject) || projectTransition || this === getMCMOProjectKey() ||
+                (!activeOptimization && !retainedPanels) ||
+                this.locked || activeProject?.locked || this.EditSession || activeProject?.EditSession ||
+                !ModelProject.all.includes(this)) return original.apply(this, arguments);
+            const transition = projectTransition = {from: activeProject, to: this};
+            const largeTree = (this.elements?.length || 0) >= 128 &&
+                (this.outliner?.length || 0) > 0;
+            const outliner = largeTree ? deferOutlinerSwitch() : null;
+            let switched = false, optimized = false;
+            try {
+                const result = original.apply(this, arguments);
+                switched = result !== false && getMCMOProjectKey() === this;
+                optimized = switched && state.enabled && activeProject === this;
+                if (switched) outliner?.loaded(this);
+                else outliner?.release();
+                return result;
+            } catch (error) {
+                outliner?.release();
+                throw error;
+            } finally {
+                if (projectTransition === transition) projectTransition = null;
+                if (retainedProjectPanels) {
+                    if (optimized) retainedProjectPanels = false;
+                    else if (!switched) deactivateProject();
+                }
+            }
+        }
+        Object.defineProperty(proto, 'select', {...own, value: select});
+        listeners.push(() => {
+            if (proto.select === select) Object.defineProperty(proto, 'select', own);
+            projectTransition = null;
+        });
+    }
+
+    function unselectProject({project} = {}) {
+        // Vue panel patches are independent of the VBO cache. Keep them while
+        // moving to an unoptimized tab too. Removing a patched row forces an
+        // update for every expanded Cube, and installing it again on return
+        // repeats the same tree-wide work. Restore the native panels only when
+        // the user explicitly disables MCMO or the plugin is unloaded.
+        const keepPanels = !!(projectTransition && projectTransition.from === project &&
+            project === activeProject && ModelProject.all.includes(projectTransition.to));
+        deactivateProject(keepPanels);
     }
 
     function optimizeModel(silent) {
@@ -10912,7 +11456,9 @@
 
     function selectProject({project}) {
         if (project === activeProject) return;
-        deactivateProject();
+        const continuing = retainedProjectPanels && projectTransition?.to === project &&
+            project === getMCMOProjectKey();
+        if (!continuing && (state.enabled || activeProject || retainedProjectPanels)) deactivateProject();
         if (project === getMCMOProjectKey() && enabledProjects.has(project)) optimizeModel(true);
     }
 
@@ -10938,8 +11484,10 @@
             }
             registerUI();
             syncFrameRate();
+            installProjectTransitions();
+            installPixelGridReuse();
             listen(Blockbench, 'select_mode', updateFloatingWidget);
-            listen(Blockbench, 'unselect_project', deactivateProject);
+            listen(Blockbench, 'unselect_project', unselectProject);
             listen(Blockbench, 'select_project', selectProject);
             listen(Blockbench, 'close_project', ({project = Project} = {}) => {
                 if (project === activeProject) deactivateProject();

@@ -6,6 +6,108 @@
     let previewScheduler = null;
     let cameraStats = null;
     let editStats = null;
+    let paintNativeTarget = null;
+
+    function setPaintNativeTarget(element) {
+        const next = state.enabled && Modes.paint && Project === activeProject &&
+            element instanceof Cube && element.mesh ? element : null;
+        if (next === paintNativeTarget) return;
+        const previous = paintNativeTarget;
+        paintNativeTarget = next;
+        for (const {cache} of renderers.values()) {
+            if (!cache || cache.project !== Project || cache.workspace !== 'paint' || cache.rebuild) continue;
+            if (previous && cache.records.has(previous)) cache.dirty.add(previous);
+            if (next && cache.records.has(next)) cache.dirty.add(next);
+        }
+        previewScheduler?.wake();
+    }
+
+    function installPaintLocalRestore() {
+        if (typeof Painter !== 'object' || !Painter) return;
+        const cleanup = [];
+        let active = false;
+        const compact = fn => typeof fn === 'function' ? Function.prototype.toString.call(fn).replace(/\s+/g, '') : '';
+
+        function patchMethod(key, accepts, after) {
+            const descriptor = Object.getOwnPropertyDescriptor(Painter, key);
+            const original = descriptor?.value;
+            if (!descriptor?.writable || typeof original !== 'function' || !accepts(compact(original))) return false;
+            function wrapped() {
+                let result, succeeded = false;
+                try {
+                    result = original.apply(this, arguments);
+                    succeeded = true;
+                    return result;
+                } finally {
+                    safe(() => after(succeeded, result, arguments));
+                }
+            }
+            Object.defineProperty(Painter, key, {...descriptor, value: wrapped});
+            cleanup.push(() => {
+                if (Painter[key] === wrapped) Object.defineProperty(Painter, key, descriptor);
+            });
+            return true;
+        }
+
+        const started = patchMethod('startPaintToolCanvas', code =>
+            code.includes('getCanvasToolPixelCoords(') && code.includes('startPaintTool('), succeeded => {
+                const element = Painter.current?.element;
+                active = succeeded && !Painter.paint_stroke_canceled && !!Undo.current_save &&
+                    element instanceof Cube && element.faces?.[Painter.current.face];
+                setPaintNativeTarget(active ? element : null);
+            });
+        const moved = patchMethod('movePaintToolCanvas', code =>
+            code.includes('getCanvasToolPixelCoords(') && code.includes('movePaintTool('), succeeded => {
+                if (!active) return;
+                if (!succeeded || !Undo.current_save || Painter.paint_stroke_canceled) {
+                    active = false;
+                    setPaintNativeTarget(null);
+                    return;
+                }
+                const element = Painter.current?.element;
+                setPaintNativeTarget(element instanceof Cube && element.faces?.[Painter.current.face] ? element : null);
+            });
+        const stopped = patchMethod('stopPaintTool', code =>
+            code.includes('Undo.finishEdit(') && code.includes('updateChangesAfterEdit('), () => {
+                if (!active) return;
+                active = false;
+                setPaintNativeTarget(null);
+            });
+
+        if (!(started && moved && stopped)) {
+            active = false;
+            setPaintNativeTarget(null);
+            while (cleanup.length) cleanup.pop()();
+            return;
+        }
+        function cancelStroke() {
+            if (!active) return;
+            active = false;
+            try {
+                // Blockbench registers pointerup for paint strokes, but a
+                // pointercancel or window blur may omit that native stop.
+                // Finish through its own cleanup path before releasing the
+                // local native Mesh route.
+                safe(() => Painter.stopPaintToolCanvas());
+            } finally {
+                setPaintNativeTarget(null);
+            }
+        }
+        function hidden() {
+            if (document.hidden) cancelStroke();
+        }
+        document.addEventListener('pointercancel', cancelStroke, true);
+        document.addEventListener('visibilitychange', hidden);
+        window.addEventListener('blur', cancelStroke);
+        bufferListeners.push(() => {
+            cancelStroke();
+            document.removeEventListener('pointercancel', cancelStroke, true);
+            document.removeEventListener('visibilitychange', hidden);
+            window.removeEventListener('blur', cancelStroke);
+            setPaintNativeTarget(null);
+            while (cleanup.length) cleanup.pop()();
+        });
+    }
 
     // At very high submission rates Chromium can collect many fast draws
     // and block a later WebGL call for several milliseconds. Only flush
@@ -87,20 +189,22 @@
             // Slider input may only submit the current cache. Let the normal
             // preview handle changed layout and any required rebuild.
             if (scaleBulk) return;
-            const next = new ModelBuffers(Project, scene, binding.renderer);
-            if (next.merged && cache?.merged && next.workspace === cache.workspace && next.project === cache.project) {
-                Object.assign(next.merged, cache.merged);
+            const merged = cache?.merged && cache.workspace === Mode.selected?.id && cache.project === Project
+                ? {bodyBuilds: cache.merged.bodyBuilds, outlineBuilds: cache.merged.outlineBuilds} : null;
+            // The old cache has already failed validation and cannot render
+            // this view. Free it before allocating another full set of pages.
+            if (cache) {
+                releaseBuffers(binding);
+                cache = null;
             }
+            const next = new ModelBuffers(Project, scene, binding.renderer);
+            if (next.merged && merged) Object.assign(next.merged, merged);
             try {
                 next.build();
                 if (!next.prepare()) throw new Error('Model changed during VBO build');
             } catch (error) {
                 next.dispose();
                 throw error;
-            }
-            if (cache) {
-                cancelScaleDraw(binding);
-                cache.dispose();
             }
             binding.cache = cache = next;
         }
@@ -284,6 +388,7 @@
             batches: cache ? cache.drawCount ?? cache.pages.size : 0,
             bufferPages: cache?.pages.size || 0,
             views: renderers.size,
+            vuePanels: typeof panelCleanup === 'function',
             scheduler: previewScheduler ? {...previewScheduler.stats, ...cameraStats} : null,
             camera: cameraStats ? {...cameraStats} : null,
             hover: hoverSession ? {...hoverSession.stats} : null
@@ -444,6 +549,7 @@
                 if (cache?.workspace === 'animate' && !cache.rebuild) cache.animatedFrame = true;
             }
         });
+        installPaintLocalRestore();
         on(Blockbench, 'undo redo', replayEdit);
         on(Blockbench, 'select_mode change_view_mode', markBuffersStale);
         const visibilityChanged = event => {

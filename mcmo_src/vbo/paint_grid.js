@@ -36,6 +36,121 @@
         return grid;
     }
 
+    // Project mode activation refreshes every UV even when its pixel grid
+    // has not changed. Keep those native lines and their event notification,
+    // avoiding another large temporary vertex array for a dense texture.
+    function installPixelGridReuse() {
+        if (typeof CubeFace !== 'function') return;
+        const controller = Cube.preview_controller;
+        const own = Object.getOwnPropertyDescriptor(controller, 'updatePixelGrid');
+        const original = own?.value;
+        const code = typeof original === 'function' && Function.prototype.toString.call(original);
+        const stretched = Cube.prototype.isStretched;
+        const stretchCode = typeof stretched === 'function' && Function.prototype.toString.call(stretched).replace(/\s+/g, '');
+        const getTexture = CubeFace.prototype.getTexture;
+        const textureCode = typeof getTexture === 'function' && Function.prototype.toString.call(getTexture);
+        const uvSize = Object.getOwnPropertyDescriptor(CubeFace.prototype, 'uv_size')?.get;
+        if (!own?.writable || !code || !['.grid_box', '.uv_width', '.frameCount', 'Float32BufferAttribute',
+            'LineSegments', 'update_painting_grid'].every(part => code.includes(part)) ||
+            !/^isStretched\(\)\{return!this\.stretch\.allEqual\(1\);?\}$/.test(stretchCode) ||
+            !textureCode?.includes('Format.single_texture') || !textureCode.includes('this.texture') ||
+            !uvSize) return;
+        const getUVSize = Function.prototype.toString.call(uvSize).replace(/\s+/g, '');
+        if (!/^getuv_size\(\)\{return\[this\.uv\[2\]-this\.uv\[0\],this\.uv\[3\]-this\.uv\[1\]\];?\}$/.test(getUVSize)) return;
+        const allEqual = Array.prototype.allEqual;
+        const dispatch = controller.dispatchEvent;
+        const textureHooks = new WeakMap();
+        let entries = new WeakMap();
+        const same = (a, b) => a.length === b.length && a.every((value, i) => Object.is(value, b[i]));
+        function inactiveTextureHooks(cube) {
+            const hooks = Blockbench.events?.get_face_texture;
+            if (!hooks?.length) return true;
+            if (cube.scope) return false;
+            return hooks.every(callback => {
+                if (typeof callback !== 'function') return false;
+                if (!textureHooks.has(callback)) {
+                    // 5.2 installs the attachable texture hook globally. Its
+                    // body has no effect for an element without a scope.
+                    const body = Function.prototype.toString.call(callback).replace(/[\s;]/g, '');
+                    textureHooks.set(callback, /^\(?([\w$]+)\)?=>\{if\(Project\.multi_file_ruleset==[\w$]+\.id&&\1\.element\?\.scope\)\{let([\w$]+)=Texture\.all\.find\(([\w$]+)=>\3\.scope==\1\.element\.scope\)if\(\2\)return\2\}\}$/.test(body));
+                }
+                return textureHooks.get(callback);
+            });
+        }
+        function signature(cube) {
+            // Inflation and stretching may use custom deformation helpers.
+            // The common uninflated path has no dependency on those helpers.
+            if (Object.getPrototypeOf(cube) !== Cube.prototype || cube.preview_controller !== controller ||
+                cube.visibility === false || cube.inflate !== 0 || cube.isStretched !== stretched ||
+                Array.prototype.allEqual !== allEqual ||
+                ![cube.from, cube.to, cube.origin, cube.stretch].every(v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite)) ||
+                cube.stretch.some(value => value !== 1) || cube.isStretched() ||
+                Object.getOwnPropertyDescriptor(CubeFace.prototype, 'uv_size')?.get !== uvSize ||
+                controller.dispatchEvent !== dispatch || Object.hasOwn(controller, 'dispatchEvent') ||
+                controller.events?.update_painting_grid?.some(callback => callback !== markCubeDirty) ||
+                !inactiveTextureHooks(cube)) return;
+            const paint = !!(Modes.paint && settings.painting_grid.value);
+            const edit = !!(Modes.edit && settings.pixel_grid.value);
+            if (!paint && !edit) return;
+            const color = Canvas.gizmo_colors?.grid;
+            if (!color?.isColor) return;
+            const values = [cube.mesh, cube.visibility, cube.inflate, ...cube.from, ...cube.to, ...cube.origin,
+                ...cube.stretch, paint, edit, color.r, color.g, color.b];
+            for (const name of ['north', 'south', 'west', 'east', 'down', 'up']) {
+                const face = cube.faces[name];
+                if (!face || Object.getPrototypeOf(face) !== CubeFace.prototype || face.getTexture !== getTexture ||
+                    Object.hasOwn(face, 'uv_size') || !Array.isArray(face.uv) || face.uv.length !== 4 ||
+                    !face.uv.every(Number.isFinite)) return;
+                const texture = face.getTexture();
+                values.push(face, face.texture, face.rotation, ...face.uv, texture);
+                if (texture) {
+                    if (!(texture instanceof Texture)) return;
+                    values.push(texture.uv_width, texture.uv_height, texture.width, texture.height, texture.frameCount);
+                }
+            }
+            return values;
+        }
+        function updatePixelGrid(cube) {
+            if (this !== controller || arguments.length !== 1 || !(cube instanceof Cube) ||
+                !enabledProjects.has(getMCMOProjectKey())) {
+                // A subsequent native edit may dispose or replace the grid
+                // after optimization was disabled on this still-open model.
+                entries.delete(cube);
+                return original.apply(this, arguments);
+            }
+            const values = signature(cube);
+            const mesh = cube.mesh, grid = mesh && stockPaintGrid(mesh), entry = entries.get(cube);
+            const position = grid?.geometry.attributes.position;
+            if (values && entry && grid === entry.grid && grid.geometry === entry.geometry &&
+                position === entry.position && position.version === entry.version && position.array === entry.array &&
+                grid.material === entry.material && grid.material.version === entry.materialVersion &&
+                grid.visible === entry.visible && grid.layers.mask === entry.mask &&
+                grid.material.visible === entry.materialVisible &&
+                grid.material.color.r === entry.red && grid.material.color.g === entry.green && grid.material.color.b === entry.blue &&
+                same(values, entry.values)) {
+                this.dispatchEvent('update_painting_grid', {element: cube});
+                return;
+            }
+            entries.delete(cube);
+            const result = original.apply(this, arguments);
+            const next = values && stockPaintGrid(cube.mesh);
+            if (next) {
+                const attribute = next.geometry.attributes.position;
+                entries.set(cube, {values, grid: next, geometry: next.geometry, position: attribute,
+                    version: attribute.version, array: attribute.array, material: next.material,
+                    materialVersion: next.material.version, visible: next.visible, mask: next.layers.mask,
+                    materialVisible: next.material.visible, red: next.material.color.r,
+                    green: next.material.color.g, blue: next.material.color.b});
+            }
+            return result;
+        }
+        Object.defineProperty(controller, 'updatePixelGrid', {...own, value: updatePixelGrid});
+        listeners.push(() => {
+            if (controller.updatePixelGrid === updatePixelGrid) Object.defineProperty(controller, 'updatePixelGrid', own);
+            entries = new WeakMap();
+        });
+    }
+
     // Roughly 12 MiB of extra positions per render cache. Dense textures
     // can create far more grid vertices than Cube vertices.
     const paintGridVertexBudget = 1 << 20;

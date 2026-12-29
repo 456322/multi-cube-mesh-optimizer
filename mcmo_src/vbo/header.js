@@ -2,7 +2,7 @@
     'use strict';
 
     const PLUGIN_ID = 'multi_cube_mesh_optimizer';
-    const VERSION = '2.0-Preview';
+    const VERSION = '2.1';
     const enabledProjects = new WeakSet();
     const listeners = [];
     const bufferListeners = [];

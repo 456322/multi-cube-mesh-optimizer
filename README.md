@@ -1,6 +1,6 @@
-# MCMO 2.0-Preview · 多 Cube 模型优化器
+# MCMO 2.1 · 多 Cube 模型优化器
 
-MCMO 用于改善 Blockbench 大型 Cube 模型的视口和编辑响应。2.0 预览版将顶点和索引缓存在 WebGL 缓冲区中，按材质和层级合并绘制。原有 Cube、Mesh 和骨骼层级仍可供 Blockbench 和其他插件访问。
+MCMO 用于改善 Blockbench 大型 Cube 模型的视口和编辑响应。2.1 保留原生模型对象，同时为兼容几何缓存 WebGL 顶点和索引缓冲区。绘画时只把当前落笔的 Cube 局部恢复到原生渲染，松手或取消后立即回到缓存路径。绘画模式的 UV 覆盖线框批量交给 Canvas 绘制，选中与不兼容元素继续使用原生 Vue。
 
 [下载插件](https://raw.githubusercontent.com/456322/multi-cube-mesh-optimizer/main/multi_cube_mesh_optimizer.js) · [使用与兼容说明](mcmo_src/COMPATIBILITY.md) · [旧版 1.3.0](https://github.com/456322/multi-cube-mesh-optimizer/releases/tag/v1.3.0)
 
@@ -24,9 +24,14 @@ https://raw.githubusercontent.com/456322/multi-cube-mesh-optimizer/main/multi_cu
 | 选择和编辑 | 优化单选、组选、全选、视口框选、Ctrl+D 复制、批量删除，以及移动、旋转、缩放和拉伸预览 |
 | 缩放模型 | 在兼容选区上用 GPU 预览倍率和中心，确认时一次写回模型与 UV |
 | 大纲、UV 和时间轴 | 减少重复节点和屏外元素更新，保留原生选择与编辑操作 |
+| 绘画中的 UV 覆盖 | Canvas 批绘未选中的标准 Cube 线框，选中面和自定义面行为保留原生 Vue |
 | 绘画、动画、显示调整和姿势 | 复用兼容的模型几何和骨骼变换，跟随原生工具和动画求值 |
 
 **按视角变化调度渲染** 默认关闭，视口静止时沿用 Blockbench 的绘制节奏。需要降低空闲负载时可在 **工具 → 多 Cube 优化器设置** 打开。
+
+## 兼容性
+
+支持 Blockbench 4.12.0 及以上。绘画 UV 线框优化只接管标准 Cube 面，Mesh、盒式 UV 和自定义面继续由 Blockbench 原生模板绘制。
 
 ## 基岩版实体缩放
 

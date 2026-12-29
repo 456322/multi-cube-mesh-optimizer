@@ -116,7 +116,94 @@
         }
     }
 
-    function deactivateProject() {
+    let projectTransition = null;
+    let retainedProjectPanels = false;
+
+    // Hold the Outliner root watcher through the first target frame. Native
+    // ModelProject.select() still updates the active project synchronously,
+    // while Vue applies the keyed tree only after the viewport is responsive.
+    function deferOutlinerSwitch() {
+        const vm = typeof Panels !== 'undefined' && Panels.outliner?.inside_vue;
+        const watcher = vm?._watcher;
+        const panel = vm?.$el;
+        if (!vm || !watcher || !panel?.isConnected || typeof watcher.update !== 'function' ||
+            typeof watcher.run !== 'function' || watcher.vm !== vm || watcher.lazy || watcher.sync) return null;
+        const update = watcher.update, run = watcher.run;
+        const updateDescriptor = Object.getOwnPropertyDescriptor(watcher, 'update');
+        const runDescriptor = Object.getOwnPropertyDescriptor(watcher, 'run');
+        if (updateDescriptor ? !updateDescriptor.writable : !Object.isExtensible(watcher)) return null;
+        if (runDescriptor ? !runDescriptor.writable : !Object.isExtensible(watcher)) return null;
+        let active = true, dirty = false, project = null, raf = null, timer = null, deadline = null, token;
+        const inert = panel.inert;
+        const ariaBusy = panel.getAttribute('aria-busy');
+        const state = {
+            loaded(value) {
+                project = value;
+                // A native target may not emit the optimized preview frame.
+                // Keep input blocked only briefly there, while optimized
+                // targets retain the longer first-frame safety window.
+                if (!enabledProjects.has(value) && deadline != null) {
+                    clearTimeout(deadline);
+                    deadline = setTimeout(state.release, 100);
+                }
+            },
+            release() {
+                if (!active) return;
+                active = false;
+                token?.delete();
+                if (raf != null) cancelAnimationFrame(raf);
+                if (timer != null) clearTimeout(timer);
+                if (deadline != null) clearTimeout(deadline);
+                if (watcher.update === blockedUpdate) {
+                    if (updateDescriptor) Object.defineProperty(watcher, 'update', updateDescriptor);
+                    else delete watcher.update;
+                }
+                if (watcher.run === blockedRun) {
+                    if (runDescriptor) Object.defineProperty(watcher, 'run', runDescriptor);
+                    else delete watcher.run;
+                }
+                if (dirty && watcher.active && !vm._isDestroyed) update.call(watcher);
+                Vue.nextTick(() => {
+                    setOutlinerSwitchHeld(false);
+                    panel.inert = inert;
+                    if (ariaBusy == null) panel.removeAttribute('aria-busy');
+                    else panel.setAttribute('aria-busy', ariaBusy);
+                });
+            }
+        };
+        function blockedUpdate() {
+            if (this !== watcher || !active) return update.apply(this, arguments);
+            dirty = true;
+        }
+        function blockedRun() {
+            if (this !== watcher || !active) return run.apply(this, arguments);
+            dirty = true;
+        }
+        Object.defineProperty(watcher, 'update', updateDescriptor
+            ? {...updateDescriptor, value: blockedUpdate}
+            : {value: blockedUpdate, writable: true, configurable: true});
+        Object.defineProperty(watcher, 'run', runDescriptor
+            ? {...runDescriptor, value: blockedRun}
+            : {value: blockedRun, writable: true, configurable: true});
+        panel.inert = true;
+        panel.setAttribute('aria-busy', 'true');
+        setOutlinerSwitchHeld(true);
+        token = Blockbench.on('render_frame', () => {
+            // select() may synchronously render the target before it returns.
+            // Do not release until loaded() arms this transition after select.
+            if (!project) return;
+            if (Project !== project) return state.release();
+            if (raf != null) return;
+            raf = requestAnimationFrame(() => {
+                raf = null;
+                timer = setTimeout(() => { timer = null; state.release(); }, 0);
+            });
+        });
+        deadline = setTimeout(state.release, 1500);
+        return state;
+    }
+
+    function deactivateProject(keepPanels = false) {
         transformPress = null;
         cancelMCMOCommand();
         state.enabled = false;
@@ -129,9 +216,69 @@
         for (const dispose of bufferListeners.splice(0)) safe(dispose);
         for (const binding of renderers.values()) uninstallPreviewRenderer(binding);
         state.last_cube_count = state.last_chunk_count = 0;
-        syncVuePanels();
-        syncTimeline();
-        syncUVPanel();
+        retainedProjectPanels = keepPanels;
+        if (!keepPanels) {
+            syncVuePanels();
+            syncTimeline();
+            syncUVPanel();
+        }
+    }
+
+    // The panel components are shared by all project tabs. Retain their
+    // patches only across one synchronous switch to another optimized tab,
+    // before Vue can flush an intermediate native rendering of every row.
+    function installProjectTransitions() {
+        if (typeof ModelProject !== 'function') return;
+        const proto = ModelProject.prototype;
+        const own = Object.getOwnPropertyDescriptor(proto, 'select');
+        const original = own?.value;
+        if (!own?.writable || typeof original !== 'function') return;
+        function select() {
+            const activeOptimization = state.enabled && activeProject === getMCMOProjectKey();
+            const retainedPanels = retainedProjectPanels && ModelProject.all.includes(this);
+            if (!(this instanceof ModelProject) || projectTransition || this === getMCMOProjectKey() ||
+                (!activeOptimization && !retainedPanels) ||
+                this.locked || activeProject?.locked || this.EditSession || activeProject?.EditSession ||
+                !ModelProject.all.includes(this)) return original.apply(this, arguments);
+            const transition = projectTransition = {from: activeProject, to: this};
+            const largeTree = (this.elements?.length || 0) >= 128 &&
+                (this.outliner?.length || 0) > 0;
+            const outliner = largeTree ? deferOutlinerSwitch() : null;
+            let switched = false, optimized = false;
+            try {
+                const result = original.apply(this, arguments);
+                switched = result !== false && getMCMOProjectKey() === this;
+                optimized = switched && state.enabled && activeProject === this;
+                if (switched) outliner?.loaded(this);
+                else outliner?.release();
+                return result;
+            } catch (error) {
+                outliner?.release();
+                throw error;
+            } finally {
+                if (projectTransition === transition) projectTransition = null;
+                if (retainedProjectPanels) {
+                    if (optimized) retainedProjectPanels = false;
+                    else if (!switched) deactivateProject();
+                }
+            }
+        }
+        Object.defineProperty(proto, 'select', {...own, value: select});
+        listeners.push(() => {
+            if (proto.select === select) Object.defineProperty(proto, 'select', own);
+            projectTransition = null;
+        });
+    }
+
+    function unselectProject({project} = {}) {
+        // Vue panel patches are independent of the VBO cache. Keep them while
+        // moving to an unoptimized tab too. Removing a patched row forces an
+        // update for every expanded Cube, and installing it again on return
+        // repeats the same tree-wide work. Restore the native panels only when
+        // the user explicitly disables MCMO or the plugin is unloaded.
+        const keepPanels = !!(projectTransition && projectTransition.from === project &&
+            project === activeProject && ModelProject.all.includes(projectTransition.to));
+        deactivateProject(keepPanels);
     }
 
     function optimizeModel(silent) {
@@ -195,7 +342,9 @@
 
     function selectProject({project}) {
         if (project === activeProject) return;
-        deactivateProject();
+        const continuing = retainedProjectPanels && projectTransition?.to === project &&
+            project === getMCMOProjectKey();
+        if (!continuing && (state.enabled || activeProject || retainedProjectPanels)) deactivateProject();
         if (project === getMCMOProjectKey() && enabledProjects.has(project)) optimizeModel(true);
     }
 
@@ -221,8 +370,10 @@
             }
             registerUI();
             syncFrameRate();
+            installProjectTransitions();
+            installPixelGridReuse();
             listen(Blockbench, 'select_mode', updateFloatingWidget);
-            listen(Blockbench, 'unselect_project', deactivateProject);
+            listen(Blockbench, 'unselect_project', unselectProject);
             listen(Blockbench, 'select_project', selectProject);
             listen(Blockbench, 'close_project', ({project = Project} = {}) => {
                 if (project === activeProject) deactivateProject();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1
+
+- Restore only the Cube currently receiving a 3D paint stroke to Blockbench's native mesh path. Return it to cached rendering immediately after release, pointer cancellation, window blur, or plugin cleanup.
+- Render compatible, unselected Cube faces in painting-mode UV overlays with a shared Canvas wireframe. Keep selected faces, non-standard Cube faces, and other element types on Blockbench's native Vue path.
+- Add Blockbench 4.12 coverage for painting-mode UV overlays and stroke cancellation.
+
 ## 2.0-Preview
 
 - Cache Cube vertex and index buffers while preserving native scene objects for editing and other plugins.

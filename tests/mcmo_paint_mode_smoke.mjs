@@ -208,6 +208,13 @@ export async function runPaintModeSmoke(evaluate, until) {
                 ColorPanel.set(color);
             }
             results.push(compare('brush released'));
+            ColorPanel.set('#21bbdd');
+            Painter.startPaintToolCanvas(data, down);
+            const cancelDown = compare('cancel brush down');
+            results.push(cancelDown);
+            document.dispatchEvent(new PointerEvent('pointercancel', {pointerType: 'mouse', bubbles: true}));
+            results.push(compare('cancel brush released'));
+            ColorPanel.set(color);
             let projected;
             if (Painter.projectScreenSpaceBrush && String(Painter.projectScreenSpaceBrush).includes('render_target_snapshot')) {
                 const prior = Painter.current;
@@ -269,7 +276,14 @@ export async function runPaintModeSmoke(evaluate, until) {
         assert.equal(byName['after screenshot'].builds, redo.builds, 'Screenshot invalidated the paint cache');
         assert.ok(byName.screenshot.lines < first.grid.lines && byName['grid off'].lines < first.grid.lines &&
             byName['grid restored'].lines === first.grid.lines, JSON.stringify(rest));
-        assert.ok(byName['brush down'].changed > 0 && byName['brush released'].builds === byName['grid off'].builds,
+        assert.ok(byName['brush down'].changed > 0 && byName['brush down'].nativeCubes === 1 &&
+            byName['brush down'].activeCubes === byName['brush down'].cachedCubes - 1 &&
+            byName['brush released'].nativeCubes === 0 &&
+            byName['brush released'].activeCubes === byName['brush released'].cachedCubes &&
+            byName['brush released'].builds === byName['grid off'].builds,
+            JSON.stringify(rest));
+        assert.ok(byName['cancel brush down'].nativeCubes === 1 && byName['cancel brush down'].activeCubes === 143 &&
+            byName['cancel brush released'].nativeCubes === 0 && byName['cancel brush released'].activeCubes === 144,
             JSON.stringify(rest));
         await evaluate('BarItems.mcmo_restore_model.click()');
         await until(() => evaluate('!window.__mcmo_api.isEnabled()'), 'restore paint mode');

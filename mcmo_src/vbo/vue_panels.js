@@ -1,6 +1,19 @@
     // These optimizations only apply to the stock Vue 2 templates. Never
     // replace Vue.prototype, freeze model data, or suspend the render watcher.
     let panelCleanup = null;
+    let outlinerSwitchHeld = false;
+    const outlinerRowSchedulers = new Set();
+
+    // Project selection can replace thousands of keyed rows in one Vue tick.
+    // Keep newly mounted rows native while the first model frame is settling.
+    // This changes only MCMO's row conversion timing and leaves Blockbench's
+    // tree, hit testing, search and drag implementation intact.
+    function setOutlinerSwitchHeld(held) {
+        outlinerSwitchHeld = !!held;
+        if (!outlinerSwitchHeld) {
+            for (const schedule of outlinerRowSchedulers) safe(schedule);
+        }
+    }
 
     // Use Blockbench's own UV-to-pixel conversion, margins and native boxes.
     // Filter the template input only. Selection, undo and dragging still use
@@ -30,6 +43,123 @@
             (x1 < bounds.x0 || y1 < bounds.y0 || x0 > bounds.x1 || y0 > bounds.y1);
     }
 
+    // In the native "all elements" view unselected per-face rectangles are
+    // pointer-events:none. A project change can otherwise allocate six Vue
+    // nodes, styles and three listeners per Cube, all in the same tick.
+    function createUVBackground(vm) {
+        let canvas, ctx;
+        function clear() {
+            if (!canvas) return;
+            canvas.remove();
+            canvas.width = canvas.height = 0;
+            canvas = ctx = null;
+        }
+        function paint(input, view, bounds) {
+            const frame = vm.$refs.frame;
+            const paintOverlay = vm.mode === 'paint' && vm.uv_overlay;
+            const allElements = !paintOverlay && vm.display_uv === 'all_elements';
+            if (input.length < 128 || !frame?.isConnected || (!paintOverlay && !allElements) ||
+                (!paintOverlay && (!input.every(c => c?.constructor === Cube && !c.box_uv) ||
+                    !input.some(c => !view.includes(c))))) return;
+            const scale = parseFloat(vm.toPixels(1));
+            if (!(scale > 0 && Number.isFinite(scale) && vm.inner_width > 0 && vm.inner_height > 0)) return;
+            // Only allocate the visible region plus the same scroll margin
+            // as the normal face filter. Never allocate a zoom-sized bitmap.
+            const x = bounds ? Math.max(-2, Math.floor(bounds.x0 * scale)) : -2;
+            const y = bounds ? Math.max(-2, Math.floor(bounds.y0 * scale)) : -2;
+            const right = bounds ? Math.min(vm.inner_width + 2, bounds.x1 * scale) : vm.inner_width + 2;
+            const bottom = bounds ? Math.min(vm.inner_height + 2, bounds.y1 * scale) : vm.inner_height + 2;
+            const w = Math.ceil(right - x), h = Math.ceil(bottom - y);
+            if (!(w > 0 && h > 0)) return;
+            const dpr = Math.min(window.devicePixelRatio || 1, 2048 / Math.max(w, h), Math.sqrt(1048576 / (w * h)));
+            const width = Math.floor(w * dpr), height = Math.floor(h * dpr);
+            if (!width || !height) return;
+            if (!canvas) {
+                canvas = document.createElement('canvas');
+                canvas.className = 'mcmo-uv-background';
+                Object.assign(canvas.style, {position: 'absolute', pointerEvents: 'none', zIndex: '1'});
+                ctx = canvas.getContext('2d');
+            }
+            if (!ctx || ctx.isContextLost?.()) return;
+            const css = getComputedStyle(frame);
+            const fill = css.getPropertyValue('--color-uv-background').trim();
+            const border = css.getPropertyValue('--color-text').trim();
+            const line = parseFloat(css.getPropertyValue('--uv-line-width'));
+            if (!fill || !border || !(line > 0)) return;
+            if (canvas.width !== width) canvas.width = width;
+            if (canvas.height !== height) canvas.height = height;
+            Object.assign(canvas.style, {left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px'});
+            ctx.setTransform(width / w, 0, 0, height / h, -x * width / w, -y * height / h);
+            ctx.clearRect(x, y, w, h);
+            ctx.fillStyle = fill;
+            ctx.strokeStyle = border;
+            ctx.lineWidth = line;
+            // Consecutive identical UVs can cover an entire atlas. Composite
+            // them once to avoid trading thousands of nodes for GPU overdraw.
+            const rgba = ctx.fillStyle.match(/^rgba\((.+),\s*([\d.]+)\)$/);
+            let left, top, rw, rh, repeats = 0, count = 0;
+            function flush() {
+                if (!repeats) return;
+                if (rgba && repeats > 1) {
+                    ctx.fillStyle = 'rgba(' + rgba[1] + ',' + (1 - (1 - Number(rgba[2])) ** repeats) + ')';
+                }
+                ctx.fillRect(left, top, rw, rh);
+                if (rgba && repeats > 1) ctx.fillStyle = fill;
+                ctx.strokeRect(left + line / 2, top + line / 2, rw - line, rh - line);
+            }
+            const native = [];
+            for (const cube of input) {
+                if (cube?.constructor !== Cube || cube.box_uv || view.includes(cube)) {
+                    native.push(cube);
+                    continue;
+                }
+                let standardPaintFaces = true;
+                if (paintOverlay) {
+                    for (const key in cube.faces) {
+                        const face = cube.faces[key];
+                        if (face?.constructor !== CubeFace || face.getTexture !== CubeFace.prototype.getTexture ||
+                            !Array.isArray(face.uv) || face.uv.length !== 4 || !face.uv.every(Number.isFinite)) {
+                            standardPaintFaces = false;
+                            break;
+                        }
+                    }
+                }
+                // Paint mode shows every mapped face only as a wireframe.
+                // Keep selected faces in Vue so their extra selection outline
+                // and any custom face behavior stay native.
+                if (paintOverlay && (!standardPaintFaces ||
+                    (typeof cube.getTypeBehavior === 'function' && !cube.getTypeBehavior('cube_faces')))) {
+                    native.push(cube);
+                    continue;
+                }
+                for (const key in cube.faces) {
+                    const face = cube.faces[key];
+                    if (!face || !view.visible(face) ||
+                        !(face.getTexture() == vm.texture || vm.texture == 0) || face.texture === null) continue;
+                    const [u, v, u2, v2] = face.uv;
+                    const l = Math.min(u, u2) * scale - 1, t = Math.min(v, v2) * scale - 1;
+                    const a = Math.abs(u2 - u) * scale + 2, b = Math.abs(v2 - v) * scale + 2;
+                    // Preserve native scroll extents for out-of-atlas UVs.
+                    if (!(l >= -1 && t >= -1 && l + a <= vm.inner_width + 1.001 && t + b <= vm.inner_height + 1.001)) return;
+                    count++;
+                    if (l === left && t === top && a === rw && b === rh) {
+                        repeats++;
+                    } else {
+                        flush();
+                        left = l; top = t; rw = Math.max(a, line * 2); rh = Math.max(b, line * 2);
+                        repeats = 1;
+                    }
+                }
+            }
+            flush();
+            if (!count) return;
+            canvas.dataset.faces = String(count);
+            if (canvas.parentNode !== frame) frame.appendChild(canvas);
+            return native;
+        }
+        return {paint, clear};
+    }
+
     function patchUVSelection(vm) {
         const options = vm?.$options;
         const template = options?.template;
@@ -49,6 +179,7 @@
         const canStack = typeof CSS !== 'undefined' &&
             CSS.supports('color', 'rgb(from red r g b / calc(1 - pow(1 - alpha, 2)))');
         let frame, bounds;
+        const background = createUVBackground(vm);
         const view = {
             includes(element) {
                 if (!frame.selected) frame.selected = vm.mappable_element_set || new Set(vm.mappable_elements);
@@ -61,6 +192,11 @@
             },
             items() {
                 const input = vm.getDisplayedUVElements();
+                const foreground = background.paint(input, view, bounds);
+                if (foreground) {
+                    frame.painted = true;
+                    return foreground;
+                }
                 const output = [];
                 const all = vm.display_uv === 'all_elements';
                 let previous;
@@ -104,8 +240,11 @@
             }
         };
         function render(h) {
-            if (vm.mcmoUV !== view || vm.mode !== 'uv' || !state.settings.uv_panel_enabled_when_optimized) {
+            const paintOverlay = vm.mode === 'paint' && vm.uv_overlay;
+            if (vm.mcmoUV !== view || (vm.mode !== 'uv' && !paintOverlay) ||
+                !state.settings.uv_panel_enabled_when_optimized) {
                 bounds = null;
+                background.clear();
                 return original.call(this, h);
             }
             frame = {boxes: new Map(), selected: null};
@@ -113,6 +252,7 @@
             try {
                 return compiled.render.call(this, h);
             } finally {
+                if (!frame.painted) background.clear();
                 frame = null;
             }
         }
@@ -127,6 +267,7 @@
         options.render = render;
         vm.$forceUpdate();
         return () => {
+            background.clear();
             root.removeEventListener('scroll', onScroll, true);
             if (options.render === render) options.render = original;
             if (vm.mcmoUV === view) delete vm.mcmoUV;
@@ -350,7 +491,12 @@
         // Newly opened groups and newly created Cubes take the short path on
         // first mount. Convert already mounted rows in bounded batches.
         function beforeMount() {
-            if (!disposed) attach(this);
+            if (disposed) return;
+            if (outlinerSwitchHeld) {
+                pending.push(this);
+                return;
+            }
+            attach(this);
         }
         const hooks = Tree.options.beforeMount;
         const installed = (hooks || []).concat(beforeMount);
@@ -382,10 +528,15 @@
             frame = requestAnimationFrame(updateBatch);
             timer = setTimeout(updateBatch, 50);
         }
+        const wakeAfterSwitch = () => {
+            quietAfter = performance.now() + 100;
+            scheduleBatch();
+        };
+        outlinerRowSchedulers.add(wakeAfterSwitch);
         function updateBatch() {
             if (disposed) return;
             cancelBatch();
-            if (cameraHeld) return;
+            if (cameraHeld || outlinerSwitchHeld) return;
             // Lines in the queue are still native and can respond to clicks.
             // Defer only MCMO's conversion while the user moves a camera.
             if (performance.now() < quietAfter) {
@@ -423,6 +574,7 @@
         }
         return () => {
             disposed = true;
+            outlinerRowSchedulers.delete(wakeAfterSwitch);
             cancelBatch();
             stopCamera?.();
             stopCamera = null;
