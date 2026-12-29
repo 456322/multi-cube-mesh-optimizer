@@ -1,6 +1,6 @@
 # MCMO 2.1 · 多 Cube 模型优化器
 
-MCMO 用于改善 Blockbench 大型 Cube 模型的视口和编辑响应。2.1 保留原生模型对象，同时为兼容几何缓存 WebGL 顶点和索引缓冲区。绘画时只把当前落笔的 Cube 局部恢复到原生渲染，松手或取消后立即回到缓存路径。绘画模式的 UV 覆盖线框批量交给 Canvas 绘制，选中与不兼容元素继续使用原生 Vue。
+MCMO 用于改善 Blockbench 大型 Cube 模型的视口和编辑响应。2.1 保留原生模型对象，同时为兼容几何缓存 WebGL 顶点和索引缓冲区。绘画时只把当前落笔的 Cube 局部恢复到原生渲染，松手或取消后立即回到缓存路径。3D 画笔移动通过空间索引缩小候选范围，也覆盖 Painter 的文档级笔画事件。绘画模式的 UV 覆盖线框批量交给 Canvas 绘制，选中与不兼容元素继续使用原生 Vue。
 
 [下载插件](https://raw.githubusercontent.com/456322/multi-cube-mesh-optimizer/main/multi_cube_mesh_optimizer.js) · [使用与兼容说明](mcmo_src/COMPATIBILITY.md) · [旧版 1.3.0](https://github.com/456322/multi-cube-mesh-optimizer/releases/tag/v1.3.0)
 
@@ -62,3 +62,4 @@ node mcmo_electron_smoke.mjs --source /path/to/blockbench --headless
 ## 许可证
 
 [MIT](LICENSE)
+

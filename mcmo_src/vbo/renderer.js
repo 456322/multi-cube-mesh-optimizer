@@ -7,6 +7,7 @@
     let cameraStats = null;
     let editStats = null;
     let paintNativeTarget = null;
+    const emptyPaintRaycast = Object.freeze({});
 
     function setPaintNativeTarget(element) {
         const next = state.enabled && Modes.paint && Project === activeProject &&
@@ -28,18 +29,20 @@
         let active = false;
         const compact = fn => typeof fn === 'function' ? Function.prototype.toString.call(fn).replace(/\s+/g, '') : '';
 
-        function patchMethod(key, accepts, after) {
+        function patchMethod(key, accepts, after, before) {
             const descriptor = Object.getOwnPropertyDescriptor(Painter, key);
             const original = descriptor?.value;
             if (!descriptor?.writable || typeof original !== 'function' || !accepts(compact(original))) return false;
             function wrapped() {
                 let result, succeeded = false;
+                const args = Array.prototype.slice.call(arguments);
+                safe(() => before?.(args, this));
                 try {
-                    result = original.apply(this, arguments);
+                    result = original.apply(this, args);
                     succeeded = true;
                     return result;
                 } finally {
-                    safe(() => after(succeeded, result, arguments));
+                    safe(() => after(succeeded, result, args));
                 }
             }
             Object.defineProperty(Painter, key, {...descriptor, value: wrapped});
@@ -66,6 +69,19 @@
                 }
                 const element = Painter.current?.element;
                 setPaintNativeTarget(element instanceof Cube && element.faces?.[Painter.current.face] ? element : null);
+            }, args => {
+                const event = args[0], tool = Toolbox.selected;
+                if (!active || args[1] || !['mousemove', 'pointermove', 'touchmove'].includes(event?.type) ||
+                    !hoverSession?.paintPick || !tool?.paintTool || tool.raycast_options || tool.onCanvasMouseMove ||
+                    (tool.brush?.screen_space && BarItems.screen_space_brush_projection?.value) ||
+                    typeof Canvas.getHoveredPreview !== 'function' || typeof Canvas.raycast !== 'function') return;
+                const preview = safe(() => Canvas.getHoveredPreview(), null);
+                if (!preview || preview.raycast !== Preview.prototype.raycast) return;
+                const pick = hoverSession.paintPick(preview, event, () => Canvas.raycast(event), false, true);
+                // Painter's native method uses `if (!data) raycast again`.
+                // Keep an empty hit truthy after an indexed miss so it won't
+                // launch a second full-scene scan.
+                if (pick) args[1] = pick.value || emptyPaintRaycast;
             });
         const stopped = patchMethod('stopPaintTool', code =>
             code.includes('Undo.finishEdit(') && code.includes('updateChangesAfterEdit('), () => {

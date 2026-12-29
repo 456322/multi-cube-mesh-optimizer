@@ -7031,6 +7031,7 @@
     let cameraStats = null;
     let editStats = null;
     let paintNativeTarget = null;
+    const emptyPaintRaycast = Object.freeze({});
 
     function setPaintNativeTarget(element) {
         const next = state.enabled && Modes.paint && Project === activeProject &&
@@ -7052,18 +7053,20 @@
         let active = false;
         const compact = fn => typeof fn === 'function' ? Function.prototype.toString.call(fn).replace(/\s+/g, '') : '';
 
-        function patchMethod(key, accepts, after) {
+        function patchMethod(key, accepts, after, before) {
             const descriptor = Object.getOwnPropertyDescriptor(Painter, key);
             const original = descriptor?.value;
             if (!descriptor?.writable || typeof original !== 'function' || !accepts(compact(original))) return false;
             function wrapped() {
                 let result, succeeded = false;
+                const args = Array.prototype.slice.call(arguments);
+                safe(() => before?.(args, this));
                 try {
-                    result = original.apply(this, arguments);
+                    result = original.apply(this, args);
                     succeeded = true;
                     return result;
                 } finally {
-                    safe(() => after(succeeded, result, arguments));
+                    safe(() => after(succeeded, result, args));
                 }
             }
             Object.defineProperty(Painter, key, {...descriptor, value: wrapped});
@@ -7090,6 +7093,19 @@
                 }
                 const element = Painter.current?.element;
                 setPaintNativeTarget(element instanceof Cube && element.faces?.[Painter.current.face] ? element : null);
+            }, args => {
+                const event = args[0], tool = Toolbox.selected;
+                if (!active || args[1] || !['mousemove', 'pointermove', 'touchmove'].includes(event?.type) ||
+                    !hoverSession?.paintPick || !tool?.paintTool || tool.raycast_options || tool.onCanvasMouseMove ||
+                    (tool.brush?.screen_space && BarItems.screen_space_brush_projection?.value) ||
+                    typeof Canvas.getHoveredPreview !== 'function' || typeof Canvas.raycast !== 'function') return;
+                const preview = safe(() => Canvas.getHoveredPreview(), null);
+                if (!preview || preview.raycast !== Preview.prototype.raycast) return;
+                const pick = hoverSession.paintPick(preview, event, () => Canvas.raycast(event), false, true);
+                // Painter's native method uses `if (!data) raycast again`.
+                // Keep an empty hit truthy after an indexed miss so it won't
+                // launch a second full-scene scan.
+                if (pick) args[1] = pick.value || emptyPaintRaycast;
             });
         const stopped = patchMethod('stopPaintTool', code =>
             code.includes('Undo.finishEdit(') && code.includes('updateChangesAfterEdit('), () => {
@@ -8548,7 +8564,8 @@
             this.precisionPreviews = new WeakMap();
             this.cleanup = [];
             this.stats = {path: 'idle', reason: null, moves: 0, nativeMoves: 0, candidates: 0,
-                queuedMoves: 0, navigationPicks: 0, gizmoUpdates: 0, precisionRays: 0, snapMarkerUpdates: 0};
+                queuedMoves: 0, navigationPicks: 0, gizmoUpdates: 0, precisionRays: 0, snapMarkerUpdates: 0,
+                paintStrokeMoves: 0, paintStrokeCandidates: 0};
             if (editStats) editStats.boundsRefits ??= 0;
             listen(Blockbench, 'update_selection select_mode unselect_mode', () => this.discardNavigation(), this.cleanup);
             this.reset();
@@ -8876,22 +8893,22 @@
         }
 
         // Let the original mousemove calculate the ray, UVs, transparent
-        // texel rejection, brush matrix and tool callbacks. Only narrow the
-        // stock candidate iteration for this synchronous move. Explicit
-        // raycasts, clicks and screen-space picking retain the full scene.
-        paintMove(preview, original, event, stockHighlight) {
+        // texel rejection, brush matrix and tool callbacks. Narrow the stock
+        // candidate iteration for both this move and Painter's document-level
+        // stroke move. Explicit raycasts, clicks and screen-space picking keep
+        // their native full-scene behavior.
+        paintPick(preview, event, run, stockHighlight = false, stroke = false) {
             const elements = Project.elements, tool = Toolbox.selected;
             const each = Array.prototype.forEach;
-            if (this.failed || !state.enabled || Project !== activeProject || event?.type !== 'mousemove' ||
+            const moveEvent = ['mousemove', 'pointermove', 'touchmove'].includes(event?.type);
+            const validTool = stroke ? !!tool?.paintTool : ['brush_tool', 'eraser', 'color_picker'].includes(tool?.id);
+            if (this.failed || !state.enabled || Project !== activeProject || !moveEvent ||
                 elements.length < bulkSelectionThreshold || elements.forEach !== each || Outliner.elements !== elements ||
-                !['brush_tool', 'eraser', 'color_picker'].includes(tool?.id) || tool.raycast_options ||
-                tool.onCanvasMouseMove || (tool.brush?.screen_space && BarItems.screen_space_brush_projection?.value) ||
-                Transformer.dragging) return original.call(preview, event);
+                !validTool || tool.raycast_options || tool.onCanvasMouseMove ||
+                (tool.brush?.screen_space && BarItems.screen_space_brush_projection?.value) || Transformer.dragging) return null;
             this.prepare();
             const index = this.index;
-            if (!this.compatible || this.elements !== elements || !index?.valid || this.boundsStale) {
-                return original.call(preview, event);
-            }
+            if (!this.compatible || this.elements !== elements || !index?.valid || this.boundsStale) return null;
             const session = this;
             let picked = false;
             function scan(callback) {
@@ -8902,8 +8919,12 @@
                 if (!picked && code.includes('.visibility') && code.includes('.locked') && code.includes('.vertex_points')) {
                     picked = true;
                     const candidates = index.query(preview.raycaster.ray);
-                    session.stats.path = 'paint';
+                    session.stats.path = stroke ? 'paint_stroke' : 'paint';
                     session.stats.candidates = candidates.length;
+                    if (stroke) {
+                        session.stats.paintStrokeMoves++;
+                        session.stats.paintStrokeCandidates = candidates.length;
+                    }
                     return each.call(candidates, callback);
                 }
                 if (picked && stockHighlight && !Modes.edit && code.includes('.preview_controller.updateHighlight(') &&
@@ -8918,7 +8939,12 @@
                 }
                 return each.apply(this, arguments);
             }
-            return withBulkMethod(elements, 'forEach', scan, () => original.call(preview, event));
+            return {value: withBulkMethod(elements, 'forEach', scan, run), accelerated: picked};
+        }
+
+        paintMove(preview, original, event, stockHighlight) {
+            const pick = this.paintPick(preview, event, () => original.call(preview, event), stockHighlight);
+            return pick ? pick.value : original.call(preview, event);
         }
 
         attach(binding) {

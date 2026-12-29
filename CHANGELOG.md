@@ -3,6 +3,7 @@
 ## 2.1
 
 - Restore only the Cube currently receiving a 3D paint stroke to Blockbench's native mesh path. Return it to cached rendering immediately after release, pointer cancellation, window blur, or plugin cleanup.
+- Use the spatial index for Painter's document-level stroke move raycasts, including empty hits, to avoid a second full model traversal.
 - Render compatible, unselected Cube faces in painting-mode UV overlays with a shared Canvas wireframe. Keep selected faces, non-standard Cube faces, and other element types on Blockbench's native Vue path.
 - Add Blockbench 4.12 coverage for painting-mode UV overlays and stroke cancellation.
 
@@ -36,3 +37,4 @@
 - Paint mode grid support.
 - Stable tool switch fallback for Blockbench 4.12.
 - Optimized runtime baseline.
+
