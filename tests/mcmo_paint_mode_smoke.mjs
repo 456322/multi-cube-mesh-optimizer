@@ -199,10 +199,35 @@ export async function runPaintModeSmoke(evaluate, until) {
             // The selection click already painted at this point. Use a
             // different color so this stroke still has a visible effect.
             const color = ColorPanel.get();
+            let strokePick;
             try {
                 ColorPanel.set('#16eedd');
                 Painter.startPaintToolCanvas(data, down);
                 results.push(compare('brush down'));
+                const strokeMoves = window.__mcmo_api.getStats().hover.paintStrokeMoves;
+                const nativeCanvasRaycast = Canvas.raycast;
+                let raycasts = 0, miss;
+                Canvas.raycast = function(event) {
+                    raycasts++;
+                    const hit = nativeCanvasRaycast.call(this, event);
+                    if (event.clientX < 0) miss = !hit;
+                    return hit;
+                };
+                try {
+                    Painter.movePaintToolCanvas(new MouseEvent('mousemove', {
+                        clientX: point.clientX, clientY: point.clientY
+                    }));
+                    const hitRaycasts = raycasts;
+                    const hitCandidates = window.__mcmo_api.getStats().hover.paintStrokeCandidates;
+                    Painter.movePaintToolCanvas(new MouseEvent('mousemove', {clientX: -10000, clientY: -10000}));
+                    const strokeHover = window.__mcmo_api.getStats().hover;
+                    strokePick = {moves: strokeHover.paintStrokeMoves - strokeMoves,
+                        hitCandidates, missCandidates: strokeHover.paintStrokeCandidates, path: strokeHover.path,
+                        hitRaycasts, missRaycasts: raycasts - hitRaycasts, miss};
+                } finally {
+                    Canvas.raycast = nativeCanvasRaycast;
+                }
+                results.push(compare('stroke move'));
             } finally {
                 Painter.stopPaintToolCanvas();
                 ColorPanel.set(color);
@@ -261,10 +286,14 @@ export async function runPaintModeSmoke(evaluate, until) {
             Modes.options.edit.select();
             TickUpdates.Run();
             results.push(compare('return to edit'));
-            return {results, intact, offscreen, projected};
+            return {results, intact, offscreen, projected, strokePick};
         });
         assert.ok(rest.intact && rest.offscreen >= 144, JSON.stringify(rest));
         assert.notEqual(rest.projected, false, 'Projected brush lost its mesh, face or UV');
+        assert.ok(rest.strokePick.moves === 2 && rest.strokePick.hitCandidates > 0 &&
+            rest.strokePick.hitCandidates < 10 && rest.strokePick.missCandidates === 0 &&
+            rest.strokePick.hitRaycasts === 1 && rest.strokePick.missRaycasts === 1 && rest.strokePick.miss &&
+            rest.strokePick.path === 'paint_stroke', JSON.stringify(rest.strokePick));
         const cases = [first.grid, first.cursor, first.clean, first.stroke, undo, redo, ...selection.rows, ...rest.results];
         for (const row of cases) {
             const fallback = ['soft alpha', 'screenshot'].includes(row.name);
