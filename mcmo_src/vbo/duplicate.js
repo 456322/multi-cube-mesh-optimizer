@@ -51,6 +51,8 @@
 
         function stockCubeModelListeners() {
             const known = [markCubeDirty, markVisibility, removeCachedCube, markSelection, markHighlight];
+            if (typeof markCubeUV === 'function') known.push(markCubeUV);
+            if (typeof markGridDirty === 'function') known.push(markGridDirty);
             return Object.values(Cube.preview_controller.events || {}).every(list =>
                 Array.isArray(list) && list.every(fn => known.includes(fn)));
         }

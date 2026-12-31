@@ -8,6 +8,15 @@
         return (tool?.id === 'vertex_snap_tool' || tool?.id === 'knife_tool') && tool === BarItems[tool.id];
     }
 
+    // Preview.mousemove tests for mesh helpers even after a successful
+    // Cube pick. The stock hasAny scans the entire outliner on a miss.
+    function stockPaintTypeCheck() {
+        if (typeof OutlinerElement !== 'function') return;
+        const method = OutlinerElement.hasAny;
+        const source = bulkFunctionSource(method);
+        if (/^(?:hasAny|function)\(\)\{returnOutliner\.elements\.length>0&&Outliner\.elements\.findIndex\(\(?([\w$]+)\)?=>\1instanceofthis\)!==-1;?\}$/.test(source)) return method;
+    }
+
     function stockPrecisionHighlights(method) {
         const source = editMethodSource(method, 'updateCubeHighlights', 2);
         const head = source && /^Outliner\.elements\.forEach\((?:\(([\w$]+)\)|([\w$]+))=>/.exec(source.body);
@@ -26,11 +35,12 @@
             this.controller = Cube.preview_controller;
             this.highlight = this.controller.updateHighlight;
             this.allHighlights = Canvas.updateCubeHighlights || window.updateCubeHighlights;
+            this.paintTypeCheck = stockPaintTypeCheck();
             this.precisionHighlights = stockPrecisionHighlights(Canvas.updateCubeHighlights);
             this.dirty = new Set();
             this.previous = null;
             this.pendingNavigation = null;
-            this.precisionPreviews = new WeakMap();
+            this.indexedPreviews = new WeakMap();
             this.cleanup = [];
             this.stats = {path: 'idle', reason: null, moves: 0, nativeMoves: 0, candidates: 0,
                 queuedMoves: 0, navigationPicks: 0, gizmoUpdates: 0, precisionRays: 0, snapMarkerUpdates: 0,
@@ -50,14 +60,25 @@
         reset() {
             this.discardNavigation();
             this.index = null;
+            this.modeIndex = null;
             this.elements = null;
             this.compatible = false;
             this.boundsStale = false;
             this.animationReady = false;
-            this.clearPaint = true;
+            this.animationLocators = null;
+            this.paintLights = null;
             this.precisionHighlightTool = null;
             this.audit = 0;
             this.dirty.clear();
+        }
+
+        switchWorkspace() {
+            // Every leaf will be checked against the current order, mesh and
+            // world pose before reuse. Never expose the old boxes to a pick.
+            const previous = this.index || this.modeIndex;
+            this.reset();
+            if (previous?.valid && previous.elements === Project.elements &&
+                previous.leaves.size >= bulkSelectionThreshold) this.modeIndex = previous;
         }
 
         // A moving bone invalidates the world boxes, but does not turn a
@@ -87,8 +108,8 @@
 
         refresh(frame) {
             const elements = Project.elements;
-            const precision = Modes.edit && precisionHoverTool();
-            if (this.precision !== precision && !this.compatible) this.reset();
+            const precision = !!Modes.edit && precisionHoverTool();
+            if (this.elements && this.precision !== precision && !this.compatible) this.reset();
             this.precision = precision;
             // A transform can dirty most leaves, or invalidate every world
             // box after a bone moves. Traverse the existing tree once when
@@ -107,19 +128,43 @@
             }
             if (this.boundsStale && !Transformer.dragging) this.reset();
             if (this.index && !this.index.valid && this.dirty.size) this.reset();
-            if (this.elements !== elements || this.count !== elements.length || this.animating !== !!Modes.animate) {
+            if (this.elements !== elements || this.count !== elements.length || this.animating !== !!Modes.animate ||
+                this.painting !== !!Modes.paint) {
                 this.elements = elements;
                 this.count = elements.length;
                 this.animating = !!Modes.animate;
+                this.painting = !!Modes.paint;
                 this.animationReady = false;
+                this.animationLocators = null;
                 this.dirty.clear();
                 this.index = null;
-                this.compatible = !!elements.length && elements.every(c => this.supported(c));
-                if (!this.compatible) return;
+                const lights = this.painting ? new Set() : null;
+                this.paintLights = null;
+                let native;
+                const supported = elements.length && elements.every((element, order) => {
+                    if ((Modes.edit || this.animating) && !precision && !(element instanceof Cube) && stockLocator(element)) {
+                        (native ??= new Map()).set(element, {cube: element, order});
+                        return true;
+                    }
+                    if (this.painting && !(element instanceof Cube) &&
+                        (element instanceof Mesh || (typeof Locator === 'function' && element instanceof Locator) ||
+                            (typeof SplineMesh === 'function' && element instanceof SplineMesh))) {
+                        (native ??= new Map()).set(element, {cube: element, order});
+                        lights.add(element);
+                        return true;
+                    }
+                    if (!this.supported(element)) return false;
+                    if (lights && element.mesh.geometry.attributes.highlight.array[0]) lights.add(element);
+                    return true;
+                });
+                // Precision and selection helpers still require a pure Cube list.
+                this.compatible = !!supported && !native;
+                if (!supported || (native && elements.length - native.size < (this.painting ? bulkSelectionThreshold : 1))) return;
                 // In Animate the stock Cube controller always clears highlights.
                 // Ordinary moves have no consumer for a triangle hit.
                 if (this.animating) {
                     this.animationReady = true;
+                    this.animationLocators = native;
                     this.clearAnimation = true;
                     return;
                 }
@@ -127,11 +172,19 @@
                     this.boundsStale = true;
                     return;
                 }
-                this.index = new CubeHoverIndex(elements);
-                if (editStats) editStats.boundsBuilds++;
+                const old = this.modeIndex;
+                this.modeIndex = null;
+                if (old?.refit(elements, (cube, mesh) => this.supported(cube, mesh), native)) {
+                    this.index = old;
+                    if (editStats) editStats.modeRefits++;
+                } else {
+                    this.index = new CubeHoverIndex(elements, native);
+                    if (editStats) editStats.boundsBuilds++;
+                }
                 // Optimization can be enabled while a native hover is lit.
                 if (this.index.valid) {
-                    this.previous = elements.find(c => !c.selected && c.mesh.geometry.attributes.highlight?.array[0]);
+                    this.paintLights = lights;
+                    this.previous = lights ? null : elements.find(c => c instanceof Cube && !c.selected && c.mesh.geometry.attributes.highlight?.array[0]);
                 }
             } else if (Transformer.dragging) {
                 // Keep pending geometry changes for the first post-drag pick.
@@ -144,6 +197,7 @@
                             break;
                         }
                         this.index.update(cube);
+                        if (this.paintLights) this.observeHighlight(cube);
                         if (editStats) editStats.boundsUpdates++;
                     }
                 }
@@ -156,6 +210,8 @@
                 for (let i = 0; i < limit; i++) {
                     const order = this.audit++ % this.count;
                     const cube = elements[order];
+                    if (this.animationLocators?.get(cube)?.order === order && stockLocator(cube)) continue;
+                    if (this.index?.native?.get(cube)?.order === order) continue;
                     if ((this.index && this.index.leaves.get(cube)?.order !== order) || !this.supported(cube)) {
                         this.reset();
                         break;
@@ -168,7 +224,10 @@
             // Native selection changes and other tools can independently set
             // or clear hover, including between two moves on the same Cube.
             const lit = element.mesh?.geometry?.attributes?.highlight?.array[0];
-            if (lit) this.clearPaint = true;
+            if (this.paintLights) {
+                if (lit) this.paintLights.add(element);
+                else this.paintLights.delete(element);
+            }
             if (lit && !element.selected) this.previous = element;
             else if (this.previous === element) this.previous = null;
         }
@@ -185,7 +244,7 @@
         // Let the stock preview construct the ray and classify hits. Points
         // have a separate radius and can include a pivot outside the Cube.
         precisionPick(preview, event, run) {
-            const stock = this.precisionPreviews.get(preview);
+            const stock = this.indexedPreviews.get(preview);
             const caster = preview?.raycaster;
             const intersect = caster?.intersectObjects;
             if (this.failed || !state.enabled || Project !== activeProject || !Modes.edit ||
@@ -364,30 +423,35 @@
         // Let the original mousemove calculate the ray, UVs, transparent
         // texel rejection, brush matrix and tool callbacks. Narrow the stock
         // candidate iteration for both this move and Painter's document-level
-        // stroke move. Explicit raycasts, clicks and screen-space picking keep
-        // their native full-scene behavior.
+        // stroke move. Projected painting still uses the native offscreen pass.
         paintPick(preview, event, run, stockHighlight = false, stroke = false) {
             const elements = Project.elements, tool = Toolbox.selected;
             const each = Array.prototype.forEach;
             const moveEvent = ['mousemove', 'pointermove', 'touchmove'].includes(event?.type);
-            const validTool = stroke ? !!tool?.paintTool : ['brush_tool', 'eraser', 'color_picker'].includes(tool?.id);
-            if (this.failed || !state.enabled || Project !== activeProject || !moveEvent ||
+            if (this.failed || !state.enabled || !Modes.paint || Project !== activeProject || !moveEvent ||
                 elements.length < bulkSelectionThreshold || elements.forEach !== each || Outliner.elements !== elements ||
-                !validTool || tool.raycast_options || tool.onCanvasMouseMove ||
-                (tool.brush?.screen_space && BarItems.screen_space_brush_projection?.value) || Transformer.dragging) return null;
+                !paintSelectionTools.has(tool?.id) || BarItems[tool.id] !== tool || tool.raycast_options || tool.onCanvasMouseMove ||
+                (stroke && (!tool.paintTool || (tool.brush?.screen_space && BarItems.screen_space_brush_projection?.value))) ||
+                Transformer.dragging) return null;
             this.prepare();
             const index = this.index;
-            if (!this.compatible || this.elements !== elements || !index?.valid || this.boundsStale) return null;
+            if (this.elements !== elements || !index?.valid || this.boundsStale) return null;
             const session = this;
             let picked = false;
+            function current() {
+                return session === hoverSession && Modes.paint && Project === activeProject && Toolbox.selected === tool &&
+                    session.index === index && index.valid && !session.boundsStale && Outliner.elements === elements &&
+                    elements.length === session.count;
+            }
             function scan(callback) {
-                if (this !== elements || session !== hoverSession || !Modes.paint || Project !== activeProject) {
+                if (this !== elements || !current()) {
                     return each.apply(this, arguments);
                 }
                 const code = bulkFunctionSource(callback);
                 if (!picked && code.includes('.visibility') && code.includes('.locked') && code.includes('.vertex_points')) {
-                    picked = true;
                     const candidates = index.query(preview.raycaster.ray);
+                    if (!index.valid) return each.apply(this, arguments);
+                    picked = true;
                     session.stats.path = stroke ? 'paint_stroke' : 'paint';
                     session.stats.candidates = candidates.length;
                     if (stroke) {
@@ -396,23 +460,62 @@
                     }
                     return each.call(candidates, callback);
                 }
-                if (picked && stockHighlight && !Modes.edit && code.includes('.preview_controller.updateHighlight(') &&
+                if (picked && stockHighlight && session.paintLights && !Modes.edit && code.includes('.preview_controller.updateHighlight(') &&
                     code.includes('.visibility') && code.includes('.mesh.geometry') &&
                     Cube.preview_controller === session.controller && session.controller.updateHighlight === session.highlight &&
-                    Canvas.updateCubeHighlights === session.allHighlights) {
+                    (Canvas.updateCubeHighlights || window.updateCubeHighlights) === session.allHighlights) {
                     const listeners = session.controller.events?.update_highlight;
                     if (listeners?.length === 1 && listeners[0] === markHighlight) {
-                        if (!session.clearPaint) return;
-                        session.clearPaint = false;
+                        // Paint only clears Cube highlights. Their notifications
+                        // remove them from the Set. Other element types stay native.
+                        session.paintLights.forEach(callback);
+                        return;
                     }
                 }
                 return each.apply(this, arguments);
             }
-            return {value: withBulkMethod(elements, 'forEach', scan, run), accelerated: picked};
+            const hasAny = this.paintTypeCheck;
+            function checkType() {
+                if (picked && current() && (this === Mesh || (typeof SplineMesh === 'function' && this === SplineMesh))) {
+                    if (index.native) {
+                        for (const element of index.native.keys()) if (element instanceof this) return true;
+                    }
+                    return false;
+                }
+                return hasAny.apply(this, arguments);
+            }
+            const move = !stroke && hasAny && OutlinerElement.hasAny === hasAny
+                ? () => withBulkMethod(OutlinerElement, 'hasAny', checkType, run) : run;
+            return {value: withBulkMethod(elements, 'forEach', scan, move), accelerated: picked};
+        }
+
+        // Keep the native Painter call and its data argument intact. Only
+        // narrow its own raycast, after touch conversion and viewport choice.
+        // In particular a miss remains false, including for other plugins.
+        paintStroke(event, run) {
+            // This only chooses where to install the scoped hook. If Canvas
+            // picks a different split view it runs that view's stock raycast.
+            const preview = event?.target?.preview || Preview.selected;
+            const stock = this.indexedPreviews.get(preview);
+            if (!stock || preview.raycast !== stock || Preview.prototype.raycast !== stock) return run();
+            const session = this;
+            let handled = false;
+            function cast(input) {
+                if (handled || this !== preview || session !== hoverSession || input !== event ||
+                    arguments.length !== 1) return stock.apply(this, arguments);
+                handled = true;
+                const pick = session.paintPick(preview, event, () => stock.call(preview, event), false, true);
+                return pick ? pick.value : stock.call(preview, event);
+            }
+            return withBulkMethod(preview, 'raycast', cast, run);
         }
 
         paintMove(preview, original, event, stockHighlight) {
             const pick = this.paintPick(preview, event, () => original.call(preview, event), stockHighlight);
+            if (!pick?.accelerated) {
+                this.stats.nativeMoves++;
+                this.stats.reason = pick ? 'raycast' : 'paint_fallback';
+            }
             return pick ? pick.value : original.call(preview, event);
         }
 
@@ -430,7 +533,7 @@
             const paintRay = source.includes('Outliner.elements.forEach(') && source.includes('this.raycaster.setFromCamera(');
             const paintHighlight = stockCubeEdit(originalEditMethod(this.highlight), 'updateHighlight', 'update_highlight', 3);
             if (paintRay && source.includes('.vertex_points') && source.includes('.intersectObjects(')) {
-                this.precisionPreviews.set(preview, raycast);
+                this.indexedPreviews.set(preview, raycast);
             }
             const features = {
                 classic: !source.includes('getBoundingClientRect'),
@@ -535,7 +638,7 @@
                 on(window, 'blur', cancel);
             }
             binding.stopHover = () => {
-                this.precisionPreviews.delete(preview);
+                this.indexedPreviews.delete(preview);
                 for (const detach of cleanup) detach();
                 if (preview.mousemove === move) {
                     if (own) preview.mousemove = original;
@@ -584,7 +687,8 @@
                 Canvas.hover_helper_vertex?.parent || Painter.screen_space_brush_cursor) return 'helper';
 
             this.prepare();
-            if (!this.compatible || this.elements !== Outliner.elements) return 'unsupported_elements';
+            const locators = Modes.edit && !this.painting ? this.index?.native : null;
+            if ((!this.compatible && !locators && !this.animationReady) || this.elements !== Outliner.elements) return 'unsupported_elements';
             if (!this.animationReady && !Transformer.dragging && !this.index?.valid) return 'invalid_index';
             const {canvas, mouse, camera, raycaster} = preview;
             let rect = navigation?.rect;
@@ -622,7 +726,7 @@
                 if (this.clearAnimation && highlight) {
                     this.clearAnimation = false;
                     for (const cube of this.elements) {
-                        if (cube.visibility && cube.mesh.geometry.attributes.highlight.array[0]) {
+                        if (cube instanceof Cube && cube.visibility && cube.mesh.geometry.attributes.highlight.array[0]) {
                             this.controller.updateHighlight(cube, null);
                         }
                     }
@@ -647,6 +751,14 @@
             const objects = [];
             for (const cube of this.index.query(raycaster.ray)) {
                 const mesh = cube.mesh;
+                if (locators?.has(cube)) {
+                    if (!stockLocator(cube, mesh)) return 'custom_locator';
+                    // 4.12 adds the Sprite independently of the Cube filters.
+                    // 5.x filters the owning node, not the marker itself.
+                    if (features.classic || (cube.visibility !== false && mesh.visible &&
+                        (!cube.locked || (features.clickLocked && tool.click_locked_elements)))) objects.push(mesh.sprite);
+                    continue;
+                }
                 if (!this.supported(cube)) return 'custom_cube';
                 if (features.classic ? (!cube.visibility || cube.locked) :
                     (cube.visibility === false || !mesh.visible || (cube.locked && !(features.clickLocked && tool.click_locked_elements)))) continue;
@@ -662,9 +774,9 @@
                     ? b.object.renderOrder - a.object.renderOrder : a.distance - b.distance);
             }
             const cube = hits.length ? OutlinerNode.uuids[hits[0].object.name] : null;
-            if (hits.length && !(cube instanceof Cube)) return 'custom_hit';
+            if (hits.length && !(cube instanceof Cube) && !locators?.has(cube)) return 'custom_hit';
             if (cube && features.orthoNear) delete Painter.current.rejected_intersects;
-            this.setHover(cube, preview);
+            this.setHover(cube instanceof Cube ? cube : null, preview);
         }
     }
 

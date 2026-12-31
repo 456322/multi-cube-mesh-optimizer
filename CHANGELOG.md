@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2
+
+- Refresh only the selected Cubes when dragging UVs. Compatible full selections of box UVs preview a shared GPU offset and write back on release. Preserve snapping, undo and redo.
+- Reuse compatible geometry when switching between Edit, Paint and Animate. Reduce repeated layout work while dragging panel, viewport and timeline dividers.
+- Keep compatible textured GeckoLib rigs with locators on the batched path in Edit and Animate. Blockbench still draws and picks the locators.
+- Reduce repeated Cube scans during paint hover and brush strokes. Keep native picking for other supported element types in mixed projects.
+
 ## 2.1
 
 - Restore only the Cube currently receiving a 3D paint stroke to Blockbench's native mesh path. Return it to cached rendering immediately after release, pointer cancellation, window blur, or plugin cleanup.

@@ -1,8 +1,10 @@
-# MCMO 2.1 · 多 Cube 模型优化器
+# MCMO 2.2 · 多 Cube 模型优化器
 
-MCMO 用于改善 Blockbench 大型 Cube 模型的视口和编辑响应。2.1 保留原生模型对象，同时为兼容几何缓存 WebGL 顶点和索引缓冲区。绘画时只把当前落笔的 Cube 局部恢复到原生渲染，松手或取消后立即回到缓存路径。3D 画笔移动通过空间索引缩小候选范围，也覆盖 Painter 的文档级笔画事件。绘画模式的 UV 覆盖线框批量交给 Canvas 绘制，选中与不兼容元素继续使用原生 Vue。
+MCMO 为大型 Cube 模型缓存 WebGL 顶点和索引缓冲区，保留 Blockbench 原生对象，方便继续使用编辑工具和其他插件。
 
-[下载插件](https://raw.githubusercontent.com/456322/multi-cube-mesh-optimizer/main/multi_cube_mesh_optimizer.js) · [使用与兼容说明](mcmo_src/COMPATIBILITY.md) · [旧版 1.3.0](https://github.com/456322/multi-cube-mesh-optimizer/releases/tag/v1.3.0)
+**2.2 更新**　拖动 UV 时只更新选中的 Cube。全选符合条件的盒式 UV 时，GPU 实时预览偏移，松手后统一写回。此版本还优化了模式切换、绘画悬停与拖笔、界面分隔线拖动，以及带定位器的 GeckoLib 模型在编辑和动画模式下的预览。
+
+[下载插件](https://raw.githubusercontent.com/456322/multi-cube-mesh-optimizer/main/multi_cube_mesh_optimizer.js) · [操作支持清单](mcmo_src/SUPPORTED_OPERATIONS.md) · [使用与兼容说明](mcmo_src/COMPATIBILITY.md) · [旧版 1.3.0](https://github.com/456322/multi-cube-mesh-optimizer/releases/tag/v1.3.0)
 
 ## 安装与启用
 
@@ -14,7 +16,7 @@ MCMO 用于改善 Blockbench 大型 Cube 模型的视口和编辑响应。2.1 �
 https://raw.githubusercontent.com/456322/multi-cube-mesh-optimizer/main/multi_cube_mesh_optimizer.js
 ```
 
-链接跟随 `main` 分支更新。独立仓库和工具合集中的 MCMO 是同一插件，安装其中一份即可。建议先用模型副本试用预览版。
+链接跟随 `main` 分支更新。独立仓库和工具合集中的 MCMO 是同一插件，安装其中一份即可。
 
 ## 主要功能
 
@@ -23,6 +25,7 @@ https://raw.githubusercontent.com/456322/multi-cube-mesh-optimizer/main/multi_cu
 | 旋转、平移和缩放视角 | 复用 VBO 和绘制批次，按视锥排除屏外区域，减少悬停检测和面板刷新 |
 | 选择和编辑 | 优化单选、组选、全选、视口框选、Ctrl+D 复制、批量删除，以及移动、旋转、缩放和拉伸预览 |
 | 缩放模型 | 在兼容选区上用 GPU 预览倍率和中心，确认时一次写回模型与 UV |
+| 拖动 UV | 按帧更新选区，保留原生吸附和撤销。单视口、单张静态贴图的兼容盒式 UV 全选可用 GPU 预览 |
 | 大纲、UV 和时间轴 | 减少重复节点和屏外元素更新，保留原生选择与编辑操作 |
 | 绘画中的 UV 覆盖 | Canvas 批绘未选中的标准 Cube 线框，选中面和自定义面行为保留原生 Vue |
 | 绘画、动画、显示调整和姿势 | 复用兼容的模型几何和骨骼变换，跟随原生工具和动画求值 |
@@ -55,6 +58,7 @@ node mcmo_build.mjs
 
 ```bash
 node mcmo_electron_smoke.mjs --source /path/to/blockbench --headless
+node mcmo_electron_smoke.mjs --source /path/to/blockbench --headless --uv-drag-only
 ```
 
 测试使用隔离的临时配置和程序生成的模型，覆盖视口、选择、变换、绘画、动画和面板。基岩版缩放用例通过键盘和鼠标事件操作主视口，统计滑块输入到 WebGL 提交的时间。显示器实际呈现时间没有计入。
@@ -62,4 +66,3 @@ node mcmo_electron_smoke.mjs --source /path/to/blockbench --headless
 ## 许可证
 
 [MIT](LICENSE)
-

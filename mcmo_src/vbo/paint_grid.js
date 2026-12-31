@@ -1,9 +1,10 @@
     // Recognize the grid built by Cube.preview_controller.updatePixelGrid.
     // A replacement with custom shading, geometry or callbacks stays native.
-    function stockPaintGrid(mesh) {
+    function stockPaintGrid(mesh, detached = false) {
         const grid = mesh.grid_box;
         const object = THREE.Object3D.prototype;
-        if (!grid || grid.parent !== mesh || !mesh.children.includes(grid) || grid.constructor !== THREE.LineSegments ||
+        if (!grid || (detached ? grid.parent !== null || mesh.children.includes(grid) :
+            grid.parent !== mesh || !mesh.children.includes(grid)) || grid.constructor !== THREE.LineSegments ||
             grid.name !== mesh.name + '_grid_box' || grid.no_export !== true ||
             grid.renderOrder !== 2 || grid.frustumCulled || grid.children.length ||
             grid.castShadow || grid.receiveShadow || !grid.matrixAutoUpdate ||
@@ -36,6 +37,10 @@
         return grid;
     }
 
+    // Only unwrap our own function during stock-controller checks. A later
+    // replacement by another plugin must still take the normal fallback.
+    const pixelGridSources = new WeakMap();
+
     // Project mode activation refreshes every UV even when its pixel grid
     // has not changed. Keep those native lines and their event notification,
     // avoiding another large temporary vertex array for a dense texture.
@@ -61,7 +66,9 @@
         const dispatch = controller.dispatchEvent;
         const textureHooks = new WeakMap();
         let entries = new WeakMap();
-        const same = (a, b) => a.length === b.length && a.every((value, i) => Object.is(value, b[i]));
+        const sides = ['north', 'south', 'west', 'east', 'down', 'up'];
+        const vector = v => Array.isArray(v) && v.length === 3 &&
+            Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
         function inactiveTextureHooks(cube) {
             const hooks = Blockbench.events?.get_face_texture;
             if (!hooks?.length) return true;
@@ -77,35 +84,55 @@
                 return textureHooks.get(callback);
             });
         }
-        function signature(cube) {
+        function signature(cube, prior) {
             // Inflation and stretching may use custom deformation helpers.
             // The common uninflated path has no dependency on those helpers.
             if (Object.getPrototypeOf(cube) !== Cube.prototype || cube.preview_controller !== controller ||
                 cube.visibility === false || cube.inflate !== 0 || cube.isStretched !== stretched ||
                 Array.prototype.allEqual !== allEqual ||
-                ![cube.from, cube.to, cube.origin, cube.stretch].every(v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite)) ||
+                !vector(cube.from) || !vector(cube.to) || !vector(cube.origin) || !vector(cube.stretch) ||
                 cube.stretch.some(value => value !== 1) || cube.isStretched() ||
                 Object.getOwnPropertyDescriptor(CubeFace.prototype, 'uv_size')?.get !== uvSize ||
                 controller.dispatchEvent !== dispatch || Object.hasOwn(controller, 'dispatchEvent') ||
-                controller.events?.update_painting_grid?.some(callback => callback !== markCubeDirty) ||
+                controller.events?.update_painting_grid?.some(callback => callback !== markGridDirty) ||
                 !inactiveTextureHooks(cube)) return;
             const paint = !!(Modes.paint && settings.painting_grid.value);
             const edit = !!(Modes.edit && settings.pixel_grid.value);
             if (!paint && !edit) return;
             const color = Canvas.gizmo_colors?.grid;
             if (!color?.isColor) return;
-            const values = [cube.mesh, cube.visibility, cube.inflate, ...cube.from, ...cube.to, ...cube.origin,
-                ...cube.stretch, paint, edit, color.r, color.g, color.b];
-            for (const name of ['north', 'south', 'west', 'east', 'down', 'up']) {
+            // Validate the saved inputs in place. Creating an array of up to
+            // 98 values per Cube on every return to Paint creates GC spikes.
+            const values = prior || [];
+            const {from, to, origin, stretch} = cube;
+            if (prior) {
+                if (prior[0] !== cube.mesh || prior[1] !== cube.visibility || prior[2] !== cube.inflate ||
+                    prior[15] !== paint || prior[16] !== edit || prior[17] !== color.r ||
+                    prior[18] !== color.g || prior[19] !== color.b) return;
+                for (let i = 0; i < 3; i++) {
+                    if (!Object.is(prior[3+i], from[i]) || !Object.is(prior[6+i], to[i]) ||
+                        !Object.is(prior[9+i], origin[i]) || !Object.is(prior[12+i], stretch[i])) return;
+                }
+            } else values.push(cube.mesh, cube.visibility, cube.inflate, ...from, ...to, ...origin, ...stretch,
+                paint, edit, color.r, color.g, color.b);
+            let i = 20;
+            for (const name of sides) {
                 const face = cube.faces[name];
                 if (!face || Object.getPrototypeOf(face) !== CubeFace.prototype || face.getTexture !== getTexture ||
                     Object.hasOwn(face, 'uv_size') || !Array.isArray(face.uv) || face.uv.length !== 4 ||
                     !face.uv.every(Number.isFinite)) return;
                 const texture = face.getTexture();
-                values.push(face, face.texture, face.rotation, ...face.uv, texture);
+                if (prior) {
+                    if (prior[i++] !== face || prior[i++] !== face.texture || prior[i++] !== face.rotation) return;
+                    for (let j = 0; j < 4; j++) if (!Object.is(prior[i++], face.uv[j])) return;
+                    if (prior[i++] !== texture) return;
+                } else values.push(face, face.texture, face.rotation, ...face.uv, texture);
                 if (texture) {
                     if (!(texture instanceof Texture)) return;
-                    values.push(texture.uv_width, texture.uv_height, texture.width, texture.height, texture.frameCount);
+                    if (prior) {
+                        if (prior[i++] !== texture.uv_width || prior[i++] !== texture.uv_height ||
+                            prior[i++] !== texture.width || prior[i++] !== texture.height || prior[i++] !== texture.frameCount) return;
+                    } else values.push(texture.uv_width, texture.uv_height, texture.width, texture.height, texture.frameCount);
                 }
             }
             return values;
@@ -118,20 +145,33 @@
                 entries.delete(cube);
                 return original.apply(this, arguments);
             }
-            const values = signature(cube);
-            const mesh = cube.mesh, grid = mesh && stockPaintGrid(mesh), entry = entries.get(cube);
+            // On leave the host removes the line and calls geometry.dispose().
+            // Three releases its GPU resources but keeps the CPU attributes
+            // on mesh.grid_box. Retain the signature while it is detached.
+            const mesh = cube.mesh;
+            if (!(Modes.paint && settings.painting_grid.value) && !(Modes.edit && settings.pixel_grid.value)) {
+                return original.apply(this, arguments);
+            }
+            const entry = entries.get(cube);
+            const detached = entry && mesh?.grid_box === entry.grid && entry.grid.parent === null;
+            const grid = entry && mesh && stockPaintGrid(mesh, detached);
             const position = grid?.geometry.attributes.position;
-            if (values && entry && grid === entry.grid && grid.geometry === entry.geometry &&
+            if (entry && grid === entry.grid && grid.geometry === entry.geometry &&
                 position === entry.position && position.version === entry.version && position.array === entry.array &&
                 grid.material === entry.material && grid.material.version === entry.materialVersion &&
                 grid.visible === entry.visible && grid.layers.mask === entry.mask &&
                 grid.material.visible === entry.materialVisible &&
                 grid.material.color.r === entry.red && grid.material.color.g === entry.green && grid.material.color.b === entry.blue &&
-                same(values, entry.values)) {
+                signature(cube, entry.values)) {
+                if (detached) {
+                    mesh.add(grid);
+                    if (editStats) editStats.gridRestores++;
+                }
                 this.dispatchEvent('update_painting_grid', {element: cube});
                 return;
             }
             entries.delete(cube);
+            const values = signature(cube);
             const result = original.apply(this, arguments);
             const next = values && stockPaintGrid(cube.mesh);
             if (next) {
@@ -145,8 +185,10 @@
             return result;
         }
         Object.defineProperty(controller, 'updatePixelGrid', {...own, value: updatePixelGrid});
+        pixelGridSources.set(updatePixelGrid, original);
         listeners.push(() => {
             if (controller.updatePixelGrid === updatePixelGrid) Object.defineProperty(controller, 'updatePixelGrid', own);
+            pixelGridSources.delete(updatePixelGrid);
             entries = new WeakMap();
         });
     }
@@ -157,7 +199,24 @@
     class PaintGridBatches {
         constructor() {
             this.draws = new Map();
+            this.attachments = new Map();
+            this.bodies = new WeakMap();
+            this.stats = {rebuilds: 0, reuses: 0, copiedVertices: 0};
             this.vertices = 0;
+        }
+
+        body(mesh) {
+            const grid = stockPaintGrid(mesh);
+            if (!grid) return mesh;
+            let view = this.bodies.get(mesh);
+            if (!view) {
+                view = Object.create(mesh);
+                view.children = [];
+                this.bodies.set(mesh, view);
+            }
+            view.children.length = 0;
+            for (const child of mesh.children) if (child !== grid) view.children.push(child);
+            return view;
         }
 
         track(record) {
@@ -171,7 +230,7 @@
             record.gridVisible = !!(grid?.visible && grid.material.visible);
             record.gridMask = grid?.layers.mask;
             if (grid) (record.gridColor ??= new THREE.Color()).copy(grid.material.color);
-            record.branch.changed = true;
+            record.branch.changed = record.branch.gridDirty = true;
         }
 
         matches(record) {
@@ -183,6 +242,7 @@
         }
 
         clear(branch) {
+            this.attachments.delete(branch);
             const lines = this.draws.get(branch);
             if (!lines) return;
             this.draws.delete(branch);
@@ -194,10 +254,22 @@
         }
 
         rebuild(branch, children) {
+            // A paint hit only changes which native body is submitted. Its
+            // grid stays in this branch, even when the body changes pages.
+            const saved = this.attachments.get(branch);
+            if (!branch.gridDirty && saved) {
+                for (const line of saved) children.push(line);
+                this.stats.reuses++;
+                return;
+            }
             this.clear(branch);
+            this.stats.rebuilds++;
+            branch.gridDirty = false;
+            const attachments = [];
+            this.attachments.set(branch, attachments);
             const groups = new Map();
             for (const mesh of branch.cached) {
-                if (!mesh.visible || branch.native.has(mesh)) continue;
+                if (!mesh.visible) continue;
                 const grid = stockPaintGrid(mesh);
                 if (!grid?.visible || !grid.material.visible) continue;
                 const source = grid.geometry.attributes.position;
@@ -216,7 +288,10 @@
                 if (grids.length < 2 || count > paintGridVertexBudget - this.vertices) {
                     // The original line can be drawn with its real parent.
                     // No extra vertex storage is needed for this branch.
-                    for (const grid of grids) children.push(grid);
+                    for (const grid of grids) {
+                        attachments.push(grid);
+                        children.push(grid);
+                    }
                     continue;
                 }
                 const positions = new Float32Array(count * 3);
@@ -246,12 +321,14 @@
                 draw.raycast = () => {};
                 cached.push(draw);
                 this.vertices += count;
+                this.stats.copiedVertices += count;
+                attachments.push(draw);
                 children.push(draw);
             }
             if (cached.length) this.draws.set(branch, cached);
         }
 
         dispose() {
-            for (const branch of this.draws.keys()) this.clear(branch);
+            for (const branch of this.attachments.keys()) this.clear(branch);
         }
     }

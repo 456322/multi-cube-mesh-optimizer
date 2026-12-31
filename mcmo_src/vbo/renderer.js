@@ -6,8 +6,9 @@
     let previewScheduler = null;
     let cameraStats = null;
     let editStats = null;
+    let uvDragWrite = null, uvDragFinish = null, uvDragPreview = null, bufferViewListener = null;
+    let uvDragFrame = null;
     let paintNativeTarget = null;
-    const emptyPaintRaycast = Object.freeze({});
 
     function setPaintNativeTarget(element) {
         const next = state.enabled && Modes.paint && Project === activeProject &&
@@ -17,8 +18,10 @@
         paintNativeTarget = next;
         for (const {cache} of renderers.values()) {
             if (!cache || cache.project !== Project || cache.workspace !== 'paint' || cache.rebuild) continue;
-            if (previous && cache.records.has(previous)) cache.dirty.add(previous);
-            if (next && cache.records.has(next)) cache.dirty.add(next);
+            // A hit transition masks two index slots, not their vertex data.
+            // Independent controller changes in dirty still take precedence.
+            if (previous && cache.records.has(previous)) cache.selectionDirty.add(previous);
+            if (next && cache.records.has(next)) cache.selectionDirty.add(next);
         }
         previewScheduler?.wake();
     }
@@ -29,20 +32,20 @@
         let active = false;
         const compact = fn => typeof fn === 'function' ? Function.prototype.toString.call(fn).replace(/\s+/g, '') : '';
 
-        function patchMethod(key, accepts, after, before) {
+        function patchMethod(key, accepts, after) {
             const descriptor = Object.getOwnPropertyDescriptor(Painter, key);
             const original = descriptor?.value;
             if (!descriptor?.writable || typeof original !== 'function' || !accepts(compact(original))) return false;
             function wrapped() {
-                let result, succeeded = false;
-                const args = Array.prototype.slice.call(arguments);
-                safe(() => before?.(args, this));
+                let succeeded = false;
                 try {
-                    result = original.apply(this, args);
+                    const result = active && key === 'movePaintToolCanvas' && hoverSession && !arguments[1]
+                        ? hoverSession.paintStroke(arguments[0], () => original.apply(this, arguments))
+                        : original.apply(this, arguments);
                     succeeded = true;
                     return result;
                 } finally {
-                    safe(() => after(succeeded, result, args));
+                    safe(() => after(succeeded));
                 }
             }
             Object.defineProperty(Painter, key, {...descriptor, value: wrapped});
@@ -56,7 +59,7 @@
             code.includes('getCanvasToolPixelCoords(') && code.includes('startPaintTool('), succeeded => {
                 const element = Painter.current?.element;
                 active = succeeded && !Painter.paint_stroke_canceled && !!Undo.current_save &&
-                    element instanceof Cube && element.faces?.[Painter.current.face];
+                    element instanceof Cube && !!element.faces?.[Painter.current.face];
                 setPaintNativeTarget(active ? element : null);
             });
         const moved = patchMethod('movePaintToolCanvas', code =>
@@ -69,19 +72,6 @@
                 }
                 const element = Painter.current?.element;
                 setPaintNativeTarget(element instanceof Cube && element.faces?.[Painter.current.face] ? element : null);
-            }, args => {
-                const event = args[0], tool = Toolbox.selected;
-                if (!active || args[1] || !['mousemove', 'pointermove', 'touchmove'].includes(event?.type) ||
-                    !hoverSession?.paintPick || !tool?.paintTool || tool.raycast_options || tool.onCanvasMouseMove ||
-                    (tool.brush?.screen_space && BarItems.screen_space_brush_projection?.value) ||
-                    typeof Canvas.getHoveredPreview !== 'function' || typeof Canvas.raycast !== 'function') return;
-                const preview = safe(() => Canvas.getHoveredPreview(), null);
-                if (!preview || preview.raycast !== Preview.prototype.raycast) return;
-                const pick = hoverSession.paintPick(preview, event, () => Canvas.raycast(event), false, true);
-                // Painter's native method uses `if (!data) raycast again`.
-                // Keep an empty hit truthy after an indexed miss so it won't
-                // launch a second full-scene scan.
-                if (pick) args[1] = pick.value || emptyPaintRaycast;
             });
         const stopped = patchMethod('stopPaintTool', code =>
             code.includes('Undo.finishEdit(') && code.includes('updateChangesAfterEdit('), () => {
@@ -194,6 +184,7 @@
 
     function releaseBuffers(binding) {
         cancelScaleDraw(binding);
+        clearInactiveModes(binding);
         if (binding.cache) binding.cache.dispose();
         binding.cache = null;
         binding.lastView = null;
@@ -201,7 +192,14 @@
 
     function prepareRenderView(binding, scene, audit = true, scaleBulk = null) {
         let cache = binding.cache;
-        if (!cache || cache.root !== Project.model_3d || cache.scene !== scene || !cache.prepare(audit)) {
+        if (!scaleBulk && cache && cache.workspace !== Mode.selected?.id) {
+            rotateModeCache(binding, scene, Mode.selected?.id);
+            cache = binding.cache;
+        }
+        const resuming = cache?.resuming;
+        if (resuming) cache.resuming = false;
+        if (!cache || cache.root !== Project.model_3d || cache.scene !== scene ||
+            (resuming && !resumeModeCache(cache)) || !cache.prepare(audit && !resuming)) {
             // Slider input may only submit the current cache. Let the normal
             // preview handle changed layout and any required rebuild.
             if (scaleBulk) return;
@@ -223,15 +221,17 @@
                 throw error;
             }
             binding.cache = cache = next;
-        }
+        } else if (resuming && editStats) editStats.modeReuses++;
         // Resolve the draw list before checking for external translucency.
         // A textured selection can have thousands of native outline nodes
         // but only one body and one outline in the actual render list.
         let batches = cache.pages.size && cache.chooseBatches(binding.renderer, binding.preview.camera);
         if (cache.bulkActive) batches += cache.selectionDraws;
-        const conflict = (cache.orderedOnly && cache.batchedMaterials.has(cache.orderedOnly) && !cache.bulkActive) ||
-            (cache.transparentOrders.size && cache.hasOrderConflict(cache.view, binding.preview.camera));
-        binding.usingBuffers = cache.pages.size > 0 && !conflict;
+        const needsOrder = cache.orderedOnly && cache.batchedMaterials.has(cache.orderedOnly) && !cache.bulkActive;
+        const conflict = needsOrder || (cache.transparentOrders.size && cache.hasOrderConflict(cache.view, binding.preview.camera));
+        binding.fallback = !cache.pages.size ? 'no_compatible_pages' : needsOrder ? 'ordered_texture' :
+            conflict ? 'transparent_object' : null;
+        binding.usingBuffers = !binding.fallback;
         if (conflict) {
             cache.bulkActive = false;
             batches = cache.pages.size;
@@ -259,6 +259,12 @@
         const binding = {renderer, preview, original, cache: null, lastView: null};
         binding.render = function(scene, camera, ...args) {
             if (binding.disabled || binding.rendering) return original.apply(this, arguments);
+            // The host's RAF is usually registered before the mouse event.
+            // Consume the pending sample here to avoid a frame of UV lag.
+            if (uvDragFrame && scene === Canvas.scene) uvDragFrame();
+            // An external update can already contain the dragged UVs. End
+            // the uniform shift before prepare() copies those slots.
+            if (uvDragPreview && scene === Canvas.scene && uvDragPreview.cache.dirty.size) uvDragPreview.sync();
             let view = scene;
             binding.lastView = null;
             const scaleDraw = binding.scaleDraw;
@@ -284,6 +290,7 @@
                         binding.cache.rebuild = true;
                     }
                     binding.usingBuffers = false;
+                    binding.fallback = 'native_pass';
                     if (binding.preview === Preview.selected && state.usingBuffers) {
                         state.usingBuffers = false;
                         updateFloatingWidget();
@@ -296,6 +303,11 @@
                 if (immediate) return;
                 view = scene;
             }
+            // An offscreen pass, screenshot or temporary fallback cannot
+            // see the editable batch's private UV uniform. Bring the source
+            // attributes up to date before handing it to the host.
+            if (uvDragPreview && scene === Canvas.scene && (view === scene ||
+                !binding.cache?.bulkActive || binding.cache.bulk !== uvDragPreview.bulk)) uvDragPreview.sync();
             binding.rendering = true;
             try {
                 const continuous = view !== scene && binding.cache.workspace === 'edit' && state.settings?.adaptive_render === false &&
@@ -347,6 +359,10 @@
             };
             css.render = binding.cssRender;
         }
+        if (renderers.size) {
+            uvDragPreview?.sync();
+            invalidateInactiveModes();
+        }
         renderers.set(renderer, binding);
         previewScheduler?.attach(binding);
         hoverSession?.attach(binding);
@@ -383,25 +399,34 @@
         const binding = renderers.get(Preview.selected?.renderer);
         const cache = binding && binding.cache;
         const selectionCubes = binding?.usingBuffers ? cache?.selectionCubes || 0 : 0;
+        const bulkActive = !!(binding?.usingBuffers && cache?.bulkActive);
         const activeCubes = cache && binding.usingBuffers ? cache.activeCount + selectionCubes - cache.modeFallbacks : 0;
         const activeOutlines = binding?.usingBuffers && cache.modeSelection ?
             cache.modeSelection.entries.size - (cache.merged ? 0 : cache.modeFallbacks) : 0;
         return {
             cachedCubes: cache ? cache.records.size : 0,
             merged: binding?.usingBuffers && cache?.merged ? {
-                ...cache.merged, meshes: cache.drawCount, cubes: cache.activeCount - cache.modeFallbacks
+                ...cache.merged, meshes: bulkActive ? 1 : cache.drawCount, cubes: cache.activeCount - cache.modeFallbacks
             } : null,
             activeCubes,
             selectionCubes: selectionCubes + activeOutlines,
             selectionDraws: selectionCubes || activeOutlines ? cache.selectionDraws : 0,
-            bulkActive: !!(binding?.usingBuffers && cache?.bulkActive),
+            bulkActive,
+            nativeLocators: cache?.locators?.size || 0,
+            renderFallback: cache && !binding.usingBuffers ? binding.fallback : null,
+            // Model/pivot changes and camera-only rows have separate lifetimes.
             bulkUploads: cache?.bulk?.uploads || 0,
+            bulkViewUpdates: cache?.bulk?.viewRows.version || 0,
             staticFlushes: cache?.submissions?.flushes || 0,
+            inactiveModes: binding?.inactive ? Array.from(binding.inactive.keys()) : [],
             culling: cache?.culler ? {...cache.culler.stats} : null,
+            paintGrid: cache?.paintGrid ? {...cache.paintGrid.stats} : null,
+            paintTarget: cache?.workspace === 'paint' && binding.usingBuffers &&
+                cache.nativeCubes.has(paintNativeTarget?.mesh) ? paintNativeTarget.uuid : null,
             edits: editStats ? {...editStats} : null,
             nativeCubes: cache ? cache.cubeCount - activeCubes : 0,
             usingBuffers: !!(cache && binding.usingBuffers),
-            batches: cache ? cache.drawCount ?? cache.pages.size : 0,
+            batches: bulkActive && !selectionCubes ? cache.selectionDraws : (cache?.drawCount ?? cache?.pages.size ?? 0),
             bufferPages: cache?.pages.size || 0,
             views: renderers.size,
             vuePanels: typeof panelCleanup === 'function',
@@ -414,17 +439,52 @@
     function markBuffersStale() {
         hoverSession?.reset();
         for (const binding of renderers.values()) {
+            clearInactiveModes(binding);
             if (binding.cache) binding.cache.rebuild = true;
+        }
+    }
+
+    function markGridDirty({element}) {
+        // Grid changes never alter the picking bounds. The incoming mode
+        // validates the actual grid attachment when it resumes its pages.
+        for (const {cache} of renderers.values()) {
+            if (cache?.paintGrid && !cache.rebuild && cache.workspace === Mode.selected?.id) cache.dirty.add(element);
         }
     }
 
     function markCubeDirty({element}) {
         if (!element) return;
         hoverSession?.dirty.add(element);
-        for (const {cache} of renderers.values()) {
+        for (const binding of renderers.values()) {
+            const {cache} = binding;
+            if (binding.inactive?.size) clearInactiveModes(binding);
             if (!cache || cache.rebuild) continue;
             cache.removed.delete(element);
             cache.dirty.add(element);
+        }
+    }
+
+    function markCubeUV(event) {
+        const cube = event.element;
+        if (!uvDragWrite?.has(cube)) return markCubeDirty(event);
+        // In a stock UV drag only the UV attribute changes. The native Mesh
+        // and the editable page (possibly masked by selection) both stay live.
+        for (const {cache} of renderers.values()) {
+            if (!cache || cache.rebuild) continue;
+            const r = cache.records.get(cube), mesh = cube.mesh;
+            const uv = mesh?.geometry?.attributes.uv;
+            if (!r || r.mesh !== mesh || cache.merged || cache.paintGrid || cache.workspace !== 'edit' ||
+                mesh.geometry !== r.geometry || mesh.material !== r.page.mesh.material || uv !== r.uvAttr ||
+                uv?.array?.length !== VERTICES_PER_CUBE * 2 || !(uv.array instanceof Float32Array)) {
+                cache.dirty.add(cube);
+                continue;
+            }
+            r.page.writeSlot('uv', r.slot, uv.array);
+            const bulk = cache.bulk;
+            const entry = bulk?.lookup.get(cube);
+            if (entry) writeAttribute(bulk.body.geometry.attributes.uv, entry.slot, uv.array);
+            r.uv = uv.version;
+            if (editStats) editStats.uvSlots++;
         }
     }
 
@@ -452,7 +512,8 @@
     }
 
     function removeCachedCube({element}) {
-        if (hoverSession?.index || hoverSession?.elements || hoverSession?.dirty.size) hoverSession.reset();
+        invalidateInactiveModes();
+        if (hoverSession?.index || hoverSession?.modeIndex || hoverSession?.elements || hoverSession?.dirty.size) hoverSession.reset();
         for (const {cache} of renderers.values()) {
             if (!cache || cache.rebuild) continue;
             cache.dirty.delete(element);
@@ -493,25 +554,27 @@
         for (const {cache} of renderers.values()) {
             if (!cache || cache.rebuild) continue;
             const record = cache.records.get(element);
-            if (!record) continue;
-            const attribute = record.mesh.geometry.attributes.highlight;
-            if (attribute?.version === record.highlight) continue;
-            if (record.mesh.geometry !== record.geometry || !attribute || attribute.itemSize !== 1 ||
-                attribute.array?.length !== VERTICES_PER_CUBE || !(attribute.array instanceof Uint8Array)) {
-                cache.dirty.add(element);
-                continue;
-            }
-            // Hover is a byte change. Leave position, normals and the BVH
-            // alone, and retain any independent geometry edit in cache.dirty.
-            if (record.active) record.page.writeSlot('highlight', record.slot, attribute.array);
-            if (cache.bulk && (cache.bulk.textured ||
-                (cache.bulk.revision === cache.nativeCubeRevision && !cache.selectionDirty.has(element)))) {
-                const entry = cache.bulk.lookup.get(element);
-                if (entry) writeAttribute(cache.bulk.body.geometry.attributes.highlight, entry.slot, attribute.array);
-            }
-            record.highlight = attribute.version;
-            previewScheduler?.wake();
+            if (record) syncHighlight(cache, element, record);
         }
+    }
+
+    function syncHighlight(cache, element, record) {
+        const attribute = record.mesh.geometry.attributes.highlight;
+        if (attribute?.version === record.highlight) return;
+        if (record.mesh.geometry !== record.geometry || !attribute || attribute.itemSize !== 1 ||
+            attribute.array?.length !== VERTICES_PER_CUBE || !(attribute.array instanceof Uint8Array)) {
+            cache.dirty.add(element);
+            return;
+        }
+        // Hover is a byte change. Keep independent geometry edits dirty.
+        if (record.active) record.page.writeSlot('highlight', record.slot, attribute.array);
+        if (cache.bulk && (cache.bulk.textured ||
+            (cache.bulk.revision === cache.nativeCubeRevision && !cache.selectionDirty.has(element)))) {
+            const entry = cache.bulk.lookup.get(element);
+            if (entry) writeAttribute(cache.bulk.body.geometry.attributes.highlight, entry.slot, attribute.array);
+        }
+        record.highlight = attribute.version;
+        previewScheduler?.wake();
     }
 
     function markSelection({element}) {
@@ -550,7 +613,9 @@
     function registerBufferEvents() {
         const on = (target, event, callback) => listen(target, event, callback, bufferListeners);
         const controller = Cube.preview_controller;
-        on(controller, 'setup update_geometry update_transform update_uv update_faces update_painting_grid', markCubeDirty);
+        on(controller, 'setup update_geometry update_transform update_faces', markCubeDirty);
+        on(controller, 'update_uv', markCubeUV);
+        on(controller, 'update_painting_grid', markGridDirty);
         on(controller, 'update_visibility', markVisibility);
         on(controller, 'remove', removeCachedCube);
         if (Group.preview_controller) on(Group.preview_controller, 'update_transform', () => {
@@ -567,7 +632,8 @@
         });
         installPaintLocalRestore();
         on(Blockbench, 'undo redo', replayEdit);
-        on(Blockbench, 'select_mode change_view_mode', markBuffersStale);
+        on(Blockbench, 'select_mode', switchWorkspace);
+        on(Blockbench, 'change_view_mode', markBuffersStale);
         const visibilityChanged = event => {
             // The stock full-list refresh has already visited each controller.
             if (Array.isArray(event?.elements) && event.elements !== Project.elements) {
@@ -575,14 +641,22 @@
             }
         };
         on(Blockbench, 'update_visibility', visibilityChanged);
-        on(Blockbench, 'update_view', event => {
+        bufferViewListener = event => {
             if (event?.element_aspects?.visibility) visibilityChanged(event);
-        });
+        };
+        on(Blockbench, 'update_view', bufferViewListener);
+        bufferListeners.push(() => { bufferViewListener = null; });
         on(Blockbench, 'finished_edit', event => {
             const aspects = event.aspects || event.entry?.before?.aspects;
             // The same material remains bound throughout a stroke. Map.version
             // drives the alpha recheck, including transitions to soft edges.
-            if (bitmapOnlyEdit(aspects) || reuseDeletedSlots(event, aspects)) return;
+            if (bitmapOnlyEdit(aspects)) return;
+            // 4.12 dispatches only {aspects}; the exact save object and
+            // synchronous onEnd scope identify this edit on both versions.
+            if (uvDragFinish && aspects === uvDragFinish && (!event.message || event.message === 'Move UV') && aspects.uv_only &&
+                !aspects.textures && !aspects.outliner && !event.remote) return;
+            if (!aspects || aspects.outliner || aspects.elements?.length || aspects.textures) invalidateInactiveModes();
+            if (reuseDeletedSlots(event, aspects)) return;
             // A normal move includes groups: [] and a bone transform only
             // changes the shared parent matrix. Neither changes page layout.
             if (!aspects || aspects.outliner || aspects.textures) {
@@ -593,6 +667,7 @@
                     moved.before.some((cube, i) => cube !== aspects.elements[i])) invalidateElements(aspects.elements);
             }
         });
-        editStats = {builds: 0, updates: 0, boundsBuilds: 0, boundsUpdates: 0, scaleImmediateDraws: 0};
+        editStats = {builds: 0, updates: 0, boundsBuilds: 0, boundsUpdates: 0, scaleImmediateDraws: 0,
+            modeReuses: 0, modeRefits: 0, gridRestores: 0};
         installEditEventGuards(bufferListeners, editStats);
     }

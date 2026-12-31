@@ -27,7 +27,8 @@
                 this.enabled = this.stats.enabled = enabled;
                 if (bulk) {
                     if (routeChanged || moved || (enabled && (bulk.upload || bulk.sizesChanged || bulk.layout))) {
-                        this.filterBulk(bulk);
+                        if (bulk.rigid) this.filterRigid(bulk);
+                        else this.filterBulk(bulk);
                     }
                 } else if (routeChanged || moved || (enabled && cache.cullPagesChanged)) {
                     this.filterPages(grouped);
@@ -114,6 +115,53 @@
             if (grouped) for (const draw of this.cache.groupBatches.draws) {
                 if (draw.indexDirty) draw.pack();
                 draw.mesh.visible = draw.geometry.drawRange.count > 0;
+            }
+        }
+
+        // Group consecutive immutable slots by parent. Scrubbing changes
+        // bone matrices, but never needs another walk over Cube vertices.
+        filterRigid(bulk) {
+            this.startPass();
+            let blocks = bulk.cullBlocks;
+            if (!blocks || bulk.sizesChanged) {
+                bulk.cullBlocks = blocks = [];
+                const body = bulk.body.geometry.attributes.position.array;
+                const lines = bulk.edges.geometry.attributes.position.array;
+                const lineSize = outlineVertices * 3;
+                let block;
+                for (const e of bulk.entries) {
+                    const parent = e.record.branch.parent;
+                    if (!block || block.parent !== parent || block.count === cullBlockSize) {
+                        block = {parent, count: 0, box: new THREE.Box3(), world: new THREE.Box3(), visible: true};
+                        blocks.push(block);
+                    }
+                    this.local.makeEmpty();
+                    this.expand(this.local, body, e.slot * cubePositionSize, cubePositionSize);
+                    this.expand(this.local, lines, e.slot * lineSize, lineSize);
+                    // The ordered stream holds original mesh-local vertices.
+                    // Bake the fixed Cube pivot into the bone-local box once.
+                    block.box.union(this.local.applyMatrix4(e.record.matrix));
+                    block.count++;
+                    e.block = block;
+                }
+                bulk.visibilityChanged = true;
+            }
+            for (const block of blocks) {
+                const world = block.parent.matrixWorld;
+                if (!block.matrix?.equals(world)) {
+                    (block.matrix ??= new THREE.Matrix4()).copy(world);
+                    block.world.copy(block.box).applyMatrix4(world);
+                }
+                const visible = this.intersects(block.world);
+                if (block.visible !== visible) {
+                    block.visible = visible;
+                    bulk.visibilityChanged = true;
+                }
+                this.stats.tested++;
+                if (!visible) {
+                    this.stats.skipped++;
+                    this.stats.culledSlots += block.count;
+                }
             }
         }
 

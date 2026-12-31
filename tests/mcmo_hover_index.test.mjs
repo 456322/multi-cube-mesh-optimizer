@@ -79,6 +79,22 @@ test('coincident and hidden cube candidates retain the original element order', 
     assert.deepEqual(intersections(raycaster, candidates), intersections(raycaster, objects));
 });
 
+test('paint queries keep native elements ordered with Cube hits and detect replacement', () => {
+    const locator = {}, mesh = {};
+    const elements = [locator, new Cube(30), new Cube(), mesh, new Cube()];
+    const native = new Map([[locator, {cube: locator, order: 0}], [mesh, {cube: mesh, order: 3}]]);
+    const index = new CubeHoverIndex(elements, native);
+    const returning = new CubeHoverIndex(elements, native);
+    assert.ok(returning.refit(elements, () => true, new Map(native)));
+    assert.deepEqual(Array.from(index.query(down(0, 0).ray)), [locator, elements[2], mesh, elements[4]]);
+    assert.deepEqual(Array.from(index.query(down(10, 0).ray)), [locator, mesh]);
+    elements[0] = {};
+    const changed = new Map([[elements[0], {cube: elements[0], order: 0}], [mesh, {cube: mesh, order: 3}]]);
+    assert.equal(returning.refit(elements, () => true, changed), false);
+    assert.deepEqual(Array.from(index.query(down(0, 0).ray)), elements);
+    assert.equal(index.valid, false);
+});
+
 test('changes to geometry and world matrices refit the leaf and every ancestor', () => {
     const cubes = Array.from({length: 16}, (_, i) => new Cube(i * 3));
     const index = new CubeHoverIndex(cubes);

@@ -11,16 +11,23 @@ import { parseArgs } from 'node:util';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const {values} = parseArgs({options: {
-    source: {type: 'string', default: '.'}, 'load-optimizer': {type: 'boolean'},
-    headless: {type: 'boolean'}, 'merged-only': {type: 'boolean'}, 'paint-vue-only': {type: 'boolean'}
+    source: {type: 'string', default: '.'}, headless: {type: 'boolean'},
+    gecko: {type: 'string'}, 'gecko-model': {type: 'string'},
+    'merged-only': {type: 'boolean'}, 'paint-vue-only': {type: 'boolean'},
+    'resize-only': {type: 'boolean'}, 'modes-only': {type: 'boolean'}, 'uv-drag-only': {type: 'boolean'}
 }});
-assert.ok(!values['merged-only'] || !values['load-optimizer'], 'Choose one smoke suite');
-assert.ok(!values['paint-vue-only'] || !values['load-optimizer'], 'Paint/Vue smoke requires MCMO');
+const suites = ['merged-only', 'paint-vue-only', 'resize-only', 'modes-only', 'uv-drag-only'].filter(key => values[key]);
+assert.ok(suites.length <= 1, 'Choose one smoke suite');
+assert.ok(!values['gecko-model'] || values.gecko, '--gecko-model requires --gecko <plugin.js>');
+assert.ok(!values.gecko || !suites.length || (values['modes-only'] && !values['gecko-model']),
+    'Run the GeckoLib smoke test separately or use --gecko with --modes-only');
 const bb = resolve(root, values.source);
 const pkg = JSON.parse(readFileSync(join(bb, 'package.json'), 'utf8'));
-const plugin = join(root, values['load-optimizer'] ? 'model_load_optimizer.js' : 'multi_cube_mesh_optimizer.js');
+const plugin = values['uv-drag-only'] && process.env.MCMO_UV_PLUGIN ? resolve(process.env.MCMO_UV_PLUGIN) :
+    values['modes-only'] && process.env.MCMO_SWITCH_PLUGIN ? resolve(process.env.MCMO_SWITCH_PLUGIN) :
+    join(root, 'multi_cube_mesh_optimizer.js');
 const executable = process.platform === 'win32' ? 'electron.exe' : 'electron';
-const electron = join(bb, 'node_modules', 'electron', 'dist', executable);
+const electron = process.env.MCMO_ELECTRON || join(bb, 'node_modules', 'electron', 'dist', executable);
 assert.ok(existsSync(electron), 'Missing Electron runtime for ' + bb);
 assert.ok(existsSync(plugin), 'Missing plugin ' + plugin);
 const tempRoot = realpathSync(tmpdir());
@@ -40,7 +47,11 @@ const testFlags = process.platform === 'win32'
 const entry = values.headless ? join(root, 'tests', 'mcmo_headless.mjs') : '.';
 // A hidden Chromium compositor can throttle RAF to one tick per second
 // after startup. Keep the real RAF clock running throughout scheduler tests.
-if (values.headless) testFlags.push('--disable-frame-rate-limit', '--disable-gpu-vsync');
+// The isolated paint suite uses ordinary event delivery and needs no uncapped rendering.
+if (values.headless && !process.env.MCMO_SMOKE_CAPPED && !values['paint-vue-only'] &&
+    !values.gecko && !values['resize-only'] && !values['modes-only'] && !values['uv-drag-only']) {
+    testFlags.push('--disable-frame-rate-limit', '--disable-gpu-vsync');
+}
 const child = spawn(electron, [entry, ...testFlags, '--remote-debugging-port=' + port, '--userData', userData], {
     cwd: bb, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     env: {...process.env, TEMP: userData, TMP: userData, TMPDIR: userData}
@@ -139,23 +150,30 @@ async function runSmoke() {
         assert.match(status.webgl, /^WebGL/);
         console.log('Headless', pkg.version, 'hidden and unfocused', JSON.stringify(status));
     }
-    if (values['load-optimizer']) {
-        const {runLoadSmoke} = await import('./tests/model_load_optimizer_smoke.mjs');
-        const version = await evaluate('Blockbench.version');
-        assert.equal(version, pkg.version);
-        console.log('Model Load Optimizer', version, JSON.stringify(await runLoadSmoke(evaluate, until, plugin)));
-        const {runLoadThumbnailSmoke} = await import('./tests/model_load_thumbnail_smoke.mjs');
-        console.log('Model Load Thumbnail', version, JSON.stringify(await runLoadThumbnailSmoke(evaluate, plugin)));
-        const {runLoadUVSmoke} = await import('./tests/model_load_uv_smoke.mjs');
-        console.log('Model Load UV', version, JSON.stringify(await runLoadUVSmoke(evaluate, plugin)));
-        const {runLoadTextureSmoke} = await import('./tests/model_load_texture_smoke.mjs');
-        console.log('Model Load Texture', version, JSON.stringify(await runLoadTextureSmoke(evaluate, plugin)));
-        return;
+    if (values.gecko) {
+        await evaluate("new Plugin().loadFromFile({path: " + JSON.stringify(resolve(values.gecko)) + "}, false)");
+        assert.ok(await evaluate('!!Formats.geckolib_model?.bone_rig'), 'GeckoLib format missing');
     }
     await evaluate("new Plugin().loadFromFile({path: " + JSON.stringify(plugin) + "}, false)");
     const loaded = await evaluate("({version: Blockbench.version, plugin: !!window.__mcmo_api, errors: (window.ErrorLog || []).slice()})");
     assert.equal(loaded.version, pkg.version);
     assert.equal(loaded.plugin, true, 'Plugin must run its onload handler');
+    if (values['uv-drag-only']) {
+        const {runUVDragSmoke} = await import('./tests/mcmo_uv_drag_smoke.mjs');
+        return runUVDragSmoke(evaluate, until, !!process.env.MCMO_UV_PLUGIN);
+    }
+    if (values['modes-only']) {
+        const {runModeSwitchSmoke} = await import('./tests/mcmo_mode_switch_smoke.mjs');
+        return runModeSwitchSmoke(evaluate, until, !!values.gecko);
+    }
+    if (values['resize-only']) {
+        const {runResizeSmoke} = await import('./tests/mcmo_resize_smoke.mjs');
+        return runResizeSmoke(evaluate, until);
+    }
+    if (values.gecko) {
+        const {runGeckoSmoke} = await import('./tests/mcmo_gecko_smoke.mjs');
+        return runGeckoSmoke(evaluate, until, values['gecko-model'] && resolve(values['gecko-model']));
+    }
     if (values['paint-vue-only']) {
         const {runPaintUVOverlaySmoke} = await import('./tests/mcmo_vue_smoke.mjs');
         console.log('Paint UV overlay', JSON.stringify(await runPaintUVOverlaySmoke(evaluate, until)));

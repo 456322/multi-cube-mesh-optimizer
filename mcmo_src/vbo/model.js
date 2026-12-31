@@ -55,6 +55,21 @@
         return typeof Vertexsnap !== 'undefined' && Vertexsnap.line?.parent === root ? Vertexsnap.line : null;
     }
 
+    // A stock locator is an Object3D carrying a single native Sprite. Its
+    // selected pivot, if any, stays attached to the original node.
+    function stockLocator(element, mesh = element?.mesh) {
+        if (typeof Locator !== 'function' || !element || Object.getPrototypeOf(element) !== Locator.prototype ||
+            element.preview_controller !== Locator.preview_controller || !mesh || mesh !== element.mesh ||
+            mesh.type !== 'locator' || mesh.name !== element.uuid || !mesh.isElement || mesh.geometry ||
+            mesh.material || !stockControlNode(mesh)) return false;
+        const sprite = mesh.sprite;
+        return sprite?.isSprite && sprite.isElement && sprite.name === element.uuid &&
+            sprite.parent === mesh && sprite.renderOrder === 0 && stockControlNode(sprite) &&
+            sprite.material?.isSpriteMaterial && sprite.raycast === THREE.Sprite.prototype.raycast &&
+            !sprite.children.length && mesh.children.includes(sprite) &&
+            (mesh.children.length === 1 || (mesh.children.length === 2 && mesh.children.includes(Canvas.pivot_marker)));
+    }
+
     function standardMaterial(material) {
         return material && (!material.wireframe || (material === Canvas.wireframeMaterial &&
             material.isMeshBasicMaterial && !material.map && !material.alphaMap && !material.envMap)) && !material.vertexColors &&
@@ -96,7 +111,7 @@
             this.mode = project.view_mode;
             this.workspace = Mode.selected?.id;
             this.supportsTextureOrder = this.workspace === 'edit' && renderer?.capabilities?.isWebGL2 &&
-                renderer.capabilities.maxVertexTextures > 0 && renderer.capabilities.maxVertexUniforms >= 320;
+                renderer.capabilities.maxVertexTextures >= 2 && renderer.capabilities.maxVertexUniforms >= 320;
             this.constantOutlines = !!settings.constant_outlines?.value;
             if (this.gridEnabled()) this.paintGrid = new PaintGridBatches();
             // These passes keep selected bodies in their ordinary pages.
@@ -135,8 +150,9 @@
                 // be sorted as one material. Never submit unordered pages
                 // for this case, even when a temporary helper blocks batching.
                 const ordered = !binary && this.supportsTextureOrder && state.settings?.group_batches &&
-                    this.project.elements.length >= bulkSelectionThreshold &&
-                    this.project.elements.every(c => c instanceof Cube && c.mesh?.material === material);
+                    this.cubeCount >= bulkSelectionThreshold &&
+                    this.project.elements.every(c => c instanceof Cube ? c.mesh?.material === material :
+                        this.locators?.get(c.mesh) === c);
                 this.textures.set(material, {map, version: map.version, binary, ordered});
                 if (ordered) this.orderedOnly = material;
             }
@@ -177,6 +193,9 @@
                 this.transparentOrders.has(object.renderOrder)) {
                 const list = Array.isArray(object.material) ? object.material : [object.material];
                 for (const material of list) {
+                    // The ordered bulk draw splits at each native sprite's
+                    // depth. Ordinary pages cannot promise this ordering.
+                    if (this.bulkActive && this.locators?.has(object.parent) && object.parent.sprite === object) continue;
                     // r129 sorts by object origin. If each textured Cube
                     // shares its page origin the native brush keeps the
                     // same depth ordering relative to every Cube.
@@ -236,7 +255,7 @@
             const view = Object.create(parent);
             view.children = [];
             const branch = {
-                parent, view, count: parent.children.length,
+                parent, view, sourceParent: parent.parent, count: parent.children.length,
                 native: new Set(), pages: new Map(), cached: new Set(), changed: true
             };
             this.branches.set(parent, branch);
@@ -324,8 +343,8 @@
                 this.paintOffsets += Number(offset) - Number(!!record.paintOffset);
                 record.paintOffset = offset;
             }
-            if (this.paintGrid && (record.grid === undefined || native !== record.native ||
-                active !== record.active || !record.matrix?.equals(mesh.matrix) ||
+            if (this.paintGrid && (record.grid === undefined || mesh.visible !== !!(record.native || record.active) ||
+                !record.matrix?.equals(mesh.matrix) ||
                 (record.grid ? !this.paintGrid.matches(record) : mesh.grid_box?.parent === mesh))) {
                 this.paintGrid.track(record);
             }
@@ -338,7 +357,22 @@
                     this.nativeCubes.delete(mesh);
                 }
                 this.nativeCubeRevision++;
-                branch.changed = true;
+                // The current brush hit occupies the last slot of the
+                // private child list. Changing it leaves all pages, grids
+                // and the model's material/branch classification intact.
+                if (this.workspace === 'paint' && !branch.changed && !branch.gridDirty &&
+                    (native ? cube === paintNativeTarget && !branch.paintLast : branch.paintLast === mesh)) {
+                    if (native) {
+                        branch.view.children.push(this.paintGrid?.body(mesh) || mesh);
+                        branch.paintLast = mesh;
+                    } else {
+                        branch.view.children.pop();
+                        branch.paintLast = null;
+                    }
+                    if (this.paintGrid) this.paintGrid.stats.reuses++;
+                } else {
+                    branch.changed = true;
+                }
                 record.native = native;
                 if (this.bulk?.textured) this.bulk.updateOutline(cube);
             }
@@ -350,6 +384,10 @@
             this.modeSelection?.track(record, cube.selected, true);
             record.highlight = mesh.geometry.attributes.highlight.version;
             record.geometry = mesh.geometry;
+            record.positionAttr = mesh.geometry.attributes.position;
+            record.normalAttr = mesh.geometry.attributes.normal;
+            record.uvAttr = mesh.geometry.attributes.uv;
+            record.highlightAttr = mesh.geometry.attributes.highlight;
             record.position = mesh.geometry.attributes.position.version;
             record.normal = mesh.geometry.attributes.normal.version;
             record.uv = mesh.geometry.attributes.uv.version;
@@ -366,6 +404,7 @@
             const {branch, mesh, page, key} = record;
             if (record.active) this.activeCount--;
             branch.cached.delete(mesh);
+            if (this.paintGrid) branch.gridDirty = true;
             branch.native.delete(mesh);
             if (this.nativeCubes.delete(mesh)) this.nativeCubeRevision++;
             branch.changed = true;
@@ -415,7 +454,7 @@
                         this.merged.bodyBuilds++;
                         for (let slot = 0; slot < part.length; slot++) {
                             const cube = part[slot], mesh = cube.mesh;
-                            const record = {branch, page, slot, key, mesh, active: mesh.visible, native: false};
+                            const record = {cube, branch, page, slot, key, mesh, active: mesh.visible, native: false};
                             this.records.set(cube, record);
                             branch.cached.add(mesh);
                             if (mesh.visible) this.activeCount++;
@@ -469,6 +508,9 @@
             const cubeByMesh = new Map();
             for (const cube of this.project.elements) {
                 if (cube instanceof Cube && cube.mesh) cubeByMesh.set(cube.mesh, cube);
+                else if (cachedModes.has(this.workspace) && stockLocator(cube)) {
+                    (this.locators ??= new Map()).set(cube.mesh, cube);
+                }
             }
             this.cubeCount = cubeByMesh.size;
             this.model = this.buildBranch(this.root, cubeByMesh);
@@ -631,7 +673,18 @@
                 if (branch.count + Number(!!pivot) + Number(!!guide && branch === this.model) !== branch.parent.children.length) return false;
                 if (!branch.changed) continue;
                 changed = true;
+                branch.paintLast = null;
                 const children = Array.from(branch.native);
+                // The native paint target keeps its own geometry and outline.
+                // Its grid is already in the stable branch batch. Omit that
+                // child from the renderer's view only, never from the model.
+                if (this.paintGrid && this.nativeCubes.size) {
+                    for (let i = 0; i < children.length; i++) {
+                        const mesh = children[i];
+                        if (!this.nativeCubes.has(mesh)) continue;
+                        children[i] = this.paintGrid.body(mesh);
+                    }
+                }
                 if (pivot) children.push(pivot);
                 for (const pages of branch.pages.values()) {
                     for (const page of pages) children.push(page.mesh);
@@ -641,12 +694,12 @@
                 branch.changed = false;
             }
             if (changed) {
-                this.onlyCubeBranches = true;
+                this.canBatchBranches = true;
                 for (const branch of this.branches.values()) {
                     for (const child of branch.native) {
-                        if (!this.nativeCubes.has(child) &&
+                        if (!this.nativeCubes.has(child) && !this.locators?.has(child) &&
                             (!child.isGroup || this.branches.get(Object.getPrototypeOf(child))?.view !== child)) {
-                            this.onlyCubeBranches = false;
+                            this.canBatchBranches = false;
                             break;
                         }
                     }
@@ -691,28 +744,47 @@
                 if (this.groupBatches || this.selection || this.controls || this.bulk) this.releaseGroups();
                 return this.drawCount;
             }
-            if (this.groupFailed || !this.onlyCubeBranches ||
-                this.records.size !== this.elementCount ||
+            if (this.groupFailed || !this.canBatchBranches ||
+                this.records.size + (this.locators?.size || 0) !== this.elementCount ||
                 (this.transparentOrders.size && this.batchedMaterials.size !== 1) ||
                 !renderer.capabilities?.isWebGL2 || !(renderer.capabilities.maxVertexUniforms >= 320)) return this.drawCount;
+            if (this.locators) {
+                for (const [mesh, element] of this.locators) {
+                    if (!this.branches.get(mesh.parent)?.native.has(mesh) || !stockLocator(element, mesh)) return this.drawCount;
+                }
+            }
             try {
                 const caps = renderer.capabilities;
                 const textured = this.transparentOrders.size > 0;
-                const useBulk = textured ? (this.orderedOnly || this.pages.size >= 8 || this.nativeCubes.size >= minSelectionBatch) :
-                    this.records.size >= bulkThreshold && this.nativeCubes.size === this.records.size;
+                // The outline refresh can lag unselect_all by a tick. A failed
+                // attempt in that gap would suppress the next Ctrl+A because
+                // the native outline membership, and thus its revision, stays
+                // the same. Wait until the selection itself is complete.
+                const useBulk = textured ? (this.orderedOnly || this.locators || this.pages.size >= 8 || this.nativeCubes.size >= minSelectionBatch) :
+                    this.records.size >= bulkThreshold && this.nativeCubes.size === this.records.size &&
+                    this.project.selected_elements.length >= this.records.size;
                 const precision = !this.scaleRequested &&
                     (Toolbox.selected?.id === 'vertex_snap_tool' || Toolbox.selected?.id === 'knife_tool');
                 if (precision && this.bulk?.invalid) this.releaseBulk();
-                if (this.workspace === 'edit' && camera && (useBulk || this.scaleRequested) && !precision &&
-                    caps.maxVertexTextures > 0 && caps.maxTextureSize >= Math.max(bulkWidth, Math.ceil(this.records.size / 64)) &&
+                // A locator sprite can sort between two surfaces on the same
+                // bone. Keep native picking and use the ordered single-texture
+                // stream for these rigs, including GeckoLib animations.
+                const orderedRig = this.workspace === 'animate' && this.merged && textured &&
+                    (this.locators || (typeof Format !== 'undefined' && Format.id === 'geckolib_model' &&
+                        this.pages.size > 1));
+                if (((this.workspace === 'edit' && (useBulk || this.scaleRequested)) || orderedRig) && camera && !precision &&
+                    caps.maxVertexTextures >= 2 && caps.maxTextureSize >= Math.max(scaleWidth, Math.ceil(this.records.size / 64)) &&
                     renderer.sortObjects && !renderer.xr?.isPresenting && this.canFlattenGroupPivot()) {
                     if (this.bulk && this.bulk.revision !== this.nativeCubeRevision && !this.bulk.resume()) this.releaseBulk();
                     if (!this.bulk && this.bulkAttempt !== this.nativeCubeRevision) {
                         this.bulkAttempt = this.nativeCubeRevision;
                         this.bulk = LargeSelection.create(this, !!this.scaleRequested && !useBulk);
                     }
-                    if (this.bulk?.compatible(renderer)) {
+                    if (this.bulk?.compatible(renderer, camera)) {
                         this.bulk.prepare();
+                        // Append after the flattened model so parent matrices
+                        // are current. No reparenting, even during selection.
+                        if (this.locators) for (const mesh of this.locators.keys()) this.view.children.push(mesh);
                         return this.drawCount = 0;
                     }
                 }
@@ -735,7 +807,7 @@
                             grouped.view.children[grouped.draws.length] = this.controls.wrapCube(mesh);
                         }
                     }
-                    if (this.nativeCubes.size >= minSelectionBatch && !this.selectionFailed) {
+                    if (this.nativeCubes.size >= minSelectionBatch && !this.selectionFailed && (grouped || !this.locators)) {
                         this.selection ??= new SelectionBatches(this);
                         this.selection.grouped = grouped;
                         this.view.onBeforeRender = this.selection.submit;
@@ -745,6 +817,7 @@
                     this.selection.dispose();
                     this.selection = null;
                 }
+                if (grouped && this.locators) for (const mesh of this.locators.keys()) this.view.children.push(mesh);
             } catch (error) {
                 this.view.children[this.viewIndex] = this.model.view;
                 this.drawCount = this.pages.size;
@@ -781,6 +854,7 @@
             this.pages.clear();
             this.records.clear();
             this.nativeCubes.clear();
+            this.locators?.clear();
             this.groupPivot = this.groupPivotBranch = null;
             this.audit = null;
             this.branches.clear();

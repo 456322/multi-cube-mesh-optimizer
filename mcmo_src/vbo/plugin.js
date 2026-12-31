@@ -46,6 +46,10 @@
                     type: 'checkbox', label: '优化 Cube 列表和原生 UV 面板', value: state.settings.vue_panels,
                     description: '精简列表图标，合并重叠的盒式 UV，缩放时只绘制视口附近的 UV。'
                 },
+                resize_preview: {
+                    type: 'checkbox', label: '拖动分隔线时预览布局', value: state.settings.resize_preview,
+                    description: '拖动时每帧预览一次尺寸，松手后再更新所有面板、视口和元素。'
+                },
                 timeline_elements: {
                     type: 'checkbox', label: '优化时间轴关键帧', value: state.settings.timeline_elements,
                     description: '仅显示视口附近和选中的关键帧。声音波形和曲线编辑器保留原生绘制。'
@@ -69,6 +73,7 @@
                 state.settings.elapsed_fps = !!form.elapsed_fps;
                 state.settings.cube_hover = !!form.cube_hover;
                 state.settings.vue_panels = !!form.vue_panels;
+                state.settings.resize_preview = !!form.resize_preview;
                 state.settings.timeline_elements = !!form.timeline_elements;
                 state.settings.uv_panel_enabled_when_optimized = !!form.uv_panel_enabled_when_optimized;
                 state.settings.uv_panel_selected_cube_limit = Math.min(16, Math.max(1, Math.round(form.uv_panel_selected_cube_limit) || 5));
@@ -296,6 +301,8 @@
             safe(() => installBillboardGuard(bufferListeners, cameraStats));
             watchTransformCancellation();
             state.enabled = true;
+            safe(() => installResizePreview(bufferListeners, editStats));
+            safe(() => installUVDrag(bufferListeners, editStats));
             // ModelScaler is independent of the gizmo and selection hooks.
             // A plugin wrapping updateSelection should not disable the dialog.
             safe(() => installScaleDialog(bufferListeners, editStats));

@@ -1,6 +1,11 @@
     const VERTICES_PER_CUBE = 24;
     const INDICES_PER_CUBE = 36;
 
+    function affineTransform(matrix) {
+        const e = matrix.elements;
+        return e[3] === 0 && e[7] === 0 && e[11] === 0 && Math.abs(e[15] - 1) <= 1e-14;
+    }
+
     // OrbitControls' spherical round trip can keep oscillating by a few
     // double-precision bits at rest. Compare against the last applied view,
     // not the previous frame. Do not change the camera or its picking ray.

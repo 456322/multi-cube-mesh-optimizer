@@ -20,6 +20,11 @@ export async function runPaintUVOverlaySmoke(evaluate, until) {
         const result = {faces: frame.querySelectorAll('.cube_uv_face').length,
             canvasFaces: Number(frame.querySelector('.mcmo-uv-background')?.dataset.faces || 0),
             hasCanvas: !!frame.querySelector('.mcmo-uv-background')};
+        uv.display_uv = 'selected_faces';
+        await Vue.nextTick();
+        result.filtered = frame.querySelectorAll('.cube_uv_face').length;
+        uv.display_uv = 'all_elements';
+        await Vue.nextTick();
         window.mcmoPaintUVSmoke = {project: Project, cubes, uv, result, originalRender: uv.$options.render};
         return result;
     })()`);
@@ -41,6 +46,26 @@ export async function runPaintUVOverlaySmoke(evaluate, until) {
         await Vue.nextTick();
         overlay.off = {faces: frame.querySelectorAll('.cube_uv_face').length,
             hasCanvas: !!frame.querySelector('.mcmo-uv-background')};
+        // Toggle without any intervening camera/tool refresh. Vue applies
+        // the frame's overlay_mode class after running the render function.
+        uv.uv_overlay = true;
+        await Vue.nextTick();
+        await Vue.nextTick();
+        const canvas = frame.querySelector('.mcmo-uv-background');
+        const ctx = canvas?.getContext('2d');
+        overlay.reopened = {width: ctx?.lineWidth, fill: ctx?.fillStyle,
+            nativeWidth: parseFloat(getComputedStyle(frame).getPropertyValue('--uv-line-width'))};
+        uv.texture = null;
+        await Vue.nextTick();
+        uv.texture = 0;
+        await Vue.nextTick();
+        await Vue.nextTick();
+        overlay.remounted = Number(uv.$refs.frame.querySelector('.mcmo-uv-background')?.dataset.faces || 0);
+        uv.display_uv = 'selected_faces';
+        await Vue.nextTick();
+        const selected = uv.$refs.frame;
+        overlay.filtered = selected.querySelectorAll('.cube_uv_face').length +
+            Number(selected.querySelector('.mcmo-uv-background')?.dataset.faces || 0);
         return overlay;
     })()`);
     try {
@@ -48,6 +73,10 @@ export async function runPaintUVOverlaySmoke(evaluate, until) {
         assert.equal(optimized.canvasFaces, 1296, JSON.stringify(optimized));
         assert.ok(optimized.hasCanvas && optimized.textureWrapper && optimized.toggle, JSON.stringify(optimized));
         assert.deepEqual(optimized.off, {faces: 0, hasCanvas: false}, JSON.stringify(optimized));
+        assert.equal(optimized.reopened.width, optimized.reopened.nativeWidth, JSON.stringify(optimized));
+        assert.equal(optimized.reopened.fill, 'rgba(0, 0, 0, 0)', JSON.stringify(optimized));
+        assert.equal(optimized.remounted, 1296, JSON.stringify(optimized));
+        assert.equal(optimized.filtered, baseline.filtered, JSON.stringify(optimized));
     } finally {
         await evaluate(`(async () => {
             const {project, uv} = mcmoPaintUVSmoke;
@@ -154,6 +183,7 @@ export async function runVueSmoke(evaluate, until) {
                 uv.mode = 'paint';
                 uv.uv_overlay = true;
                 uv.texture = 0;
+                await Vue.nextTick();
                 await Vue.nextTick();
                 const paintFrame = uv.$refs.frame;
                 const paintFaces = Array.from(paintFrame.querySelectorAll('.cube_uv_face'));
@@ -450,6 +480,7 @@ export async function runVueSmoke(evaluate, until) {
         uv.mode = 'paint';
         uv.uv_overlay = true;
         uv.texture = 0;
+        await Vue.nextTick();
         await Vue.nextTick();
         return !!uv.$refs.frame.querySelector('.mcmo-uv-background');
     });

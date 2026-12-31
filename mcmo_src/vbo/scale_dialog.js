@@ -5,7 +5,7 @@
     function buildScaleTexture(cache, bulk, scaleGroups) {
         const groups = new Set(scaleGroups);
         const frames = new Map();
-        const root = cache.root, data = new Float32Array(bulk.data.length);
+        const root = cache.root, data = new Float32Array(64 * bulk.texture.image.height * scaleStride);
         root.updateMatrixWorld(true);
         function coefficients(node, basis) {
             const parent = Format.bone_rig && node.parent instanceof Group ? node.parent : null;
@@ -37,7 +37,7 @@
         let marker, uniform = cache.records.size === cache.project.selected_elements.length &&
             (!Format.bone_rig || groups.size === Group.all.length);
         for (const {cube, slot, mesh} of bulk.entries) {
-            const start = slot * bulkStride;
+            const start = slot * scaleStride;
             mesh.matrixWorld.toArray(data, start);
             if (!cube.selected) {
                 if (groups.has(cube.parent)) return;
@@ -60,7 +60,7 @@
             if (bulk.pivot?.parent === mesh) marker = {frame, basis: basis.clone()};
         }
         if (!marker && bulk.pivot) marker = frames.get(Group.first_selected);
-        const texture = new THREE.DataTexture(data, bulkWidth, bulk.texture.image.height, THREE.RGBAFormat, THREE.FloatType);
+        const texture = new THREE.DataTexture(data, scaleWidth, bulk.texture.image.height, THREE.RGBAFormat, THREE.FloatType);
         texture.magFilter = texture.minFilter = THREE.NearestFilter;
         texture.needsUpdate = true;
         return {texture, marker, uniform};

@@ -168,6 +168,7 @@
             'mcmoUV' in vm || Vue.compile(template).render !== options.render) return;
         const original = options.render;
         const replacement = template.replace(loop, 'v-for="element in mcmoUV.items()"')
+            .replace('class="cube_box_uv uv_face"', 'class="cube_box_uv uv_face" :data-mcmo-box="element.uuid"')
             .replaceAll('mappable_elements.includes(element)', 'mcmoUV.includes(element)')
             .replace('v-if="(face.getTexture() == texture || texture == 0)', 'v-if="mcmoUV.visible(face) && (face.getTexture() == texture || texture == 0)')
             .replace(/(class="uv_fill" [^>]*?v-if="[^"]+" :style="\{)/g, '$1backgroundColor: mcmoUV.fill(element), ')
@@ -178,9 +179,14 @@
 
         const canStack = typeof CSS !== 'undefined' &&
             CSS.supports('color', 'rgb(from red r g b / calc(1 - pow(1 - alpha, 2)))');
-        let frame, bounds;
+        // Older templates still filter per-face UVs in Paint, even with
+        // the overlay enabled. Let their native selection predicate run.
+        const paintShowsAll = template.includes("|| mode == 'paint' || isFaceSelected(element, key)");
+        let frame, bounds, awaitingFrame = false;
         const background = createUVBackground(vm);
         const view = {
+            version: 0,
+            clippedBoxes: false,
             includes(element) {
                 if (!frame.selected) frame.selected = vm.mappable_element_set || new Set(vm.mappable_elements);
                 return frame.selected.has(element);
@@ -192,6 +198,23 @@
             },
             items() {
                 const input = vm.getDisplayedUVElements();
+                const overlay = vm.mode === 'paint' && !!vm.uv_overlay;
+                if (overlay && vm.display_uv === 'selected_faces' && !paintShowsAll) return input;
+                // Vue updates the element ref and overlay CSS after render.
+                // Wait for that patch before sampling geometry and theme
+                // values. Avoid mounting a full set of temporary face nodes.
+                const node = vm.$refs.frame;
+                if (input.length >= 128 && (overlay || vm.display_uv === 'all_elements') &&
+                    (!node || node.classList.contains('overlay_mode') !== overlay) && !awaitingFrame) {
+                    awaitingFrame = true;
+                    vm.$nextTick(() => {
+                        if (vm.mcmoUV !== view || vm._isDestroyed) return;
+                        if (vm.$refs.frame) vm.$forceUpdate();
+                        else awaitingFrame = false;
+                    });
+                    return [];
+                }
+                awaitingFrame = false;
                 const foreground = background.paint(input, view, bounds);
                 if (foreground) {
                     frame.painted = true;
@@ -211,7 +234,10 @@
                     const [sx, sy, sz] = size;
                     const [x, y] = element.uv_offset;
                     if (sx >= 0 && sy >= 0 && sz >= 0 &&
-                        uvOutside(bounds, x, y, x + 2 * (sx + sz), y + sy + sz)) continue;
+                        uvOutside(bounds, x, y, x + 2 * (sx + sz), y + sy + sz)) {
+                        if (!all || view.includes(element)) view.clippedBoxes = true;
+                        continue;
+                    }
                     const selected = !all || view.includes(element);
                     // Only consecutive boxes in the same stacking layer can
                     // share a fill. Preserve the last (native hit-test) target.
@@ -240,6 +266,8 @@
             }
         };
         function render(h) {
+            view.version++;
+            view.clippedBoxes = false;
             const paintOverlay = vm.mode === 'paint' && vm.uv_overlay;
             if (vm.mcmoUV !== view || (vm.mode !== 'uv' && !paintOverlay) ||
                 !state.settings.uv_panel_enabled_when_optimized) {

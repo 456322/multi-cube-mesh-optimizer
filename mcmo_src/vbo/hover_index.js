@@ -77,8 +77,11 @@
     // Broad phase only. The caller owns model invalidation, visibility checks,
     // and the native narrow phase that resolves faces and equal-depth hits.
     class CubeHoverIndex {
-        constructor(elements) {
+        constructor(elements, native = null) {
             this.elements = elements;
+            // Edit rigs may have locator sprites. Paint can also contain meshes.
+            // Keep those in every native query, in the original outliner order.
+            this.native = native;
             this.leaves = new Map();
             this.point = new THREE.Vector3();
             this.meshRaycast = THREE.Mesh.prototype.raycast;
@@ -87,6 +90,7 @@
             const leaves = [];
             for (let order = 0; order < elements.length; order++) {
                 const cube = elements[order];
+                if (native?.has(cube)) continue;
                 const mesh = cube instanceof Cube && cube.mesh;
                 const box = new THREE.Box3();
                 if (this.leaves.has(cube) || !setCubeHoverBounds(mesh, box, this.point, this.meshRaycast)) {
@@ -115,9 +119,15 @@
             }
         }
 
-        refit(elements, supported) {
-            if (!this.valid || elements !== this.elements || elements.length !== this.leaves.size ||
+        refit(elements, supported, native = null) {
+            if (!this.valid || elements !== this.elements || elements.length !== this.leaves.size + (native?.size || 0) ||
+                (native?.size || 0) !== (this.native?.size || 0) ||
                 this.meshRaycast !== THREE.Mesh.prototype.raycast) return this.valid = false;
+            if (native) {
+                for (const [item, entry] of native) {
+                    if (elements[entry.order] !== item || this.native?.get(item)?.order !== entry.order) return this.valid = false;
+                }
+            }
             // Use Map insertion order, which remains the model order even
             // though buildCubeHoverTree sorts the temporary leaf arrays.
             for (const leaf of this.leaves.values()) {
@@ -134,12 +144,22 @@
         }
 
         query(ray) {
-            if (this.leaves.size !== this.elements.length || this.meshRaycast !== THREE.Mesh.prototype.raycast) {
+            if (this.leaves.size + (this.native?.size || 0) !== this.elements.length ||
+                this.meshRaycast !== THREE.Mesh.prototype.raycast) {
                 this.valid = false;
             }
             if (!this.valid) return this.elements.slice();
-            if (!this.root) return [];
+            if (!this.root) return this.elements.slice();
             const hits = [];
+            if (this.native) {
+                for (const entry of this.native.values()) {
+                    if (this.elements[entry.order] !== entry.cube) {
+                        this.valid = false;
+                        return this.elements.slice();
+                    }
+                    hits.push(entry);
+                }
+            }
             const pending = [this.root];
             while (pending.length) {
                 const node = pending.pop();

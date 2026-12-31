@@ -286,6 +286,7 @@
             const attr = line?.geometry.attributes.position;
             record.selected = !!selected;
             if (line === record.line && record.lineAttr === attr && record.lineVersion === attr?.version) return;
+            this.cache.bulk?.updateOutline(record.cube);
             record.line = line;
             record.lineAttr = attr;
             record.lineVersion = attr?.version;

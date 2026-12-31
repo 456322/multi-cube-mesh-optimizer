@@ -1,6 +1,6 @@
 {
   "name": "multi-cube-mesh-optimizer",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": false,
   "description": "Blockbench plugin for smoother editing and viewport rendering of models with many Cube elements.",
   "license": "MIT",

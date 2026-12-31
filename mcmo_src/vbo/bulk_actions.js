@@ -229,6 +229,16 @@
             function wrapped() {
                 const run = () => original.apply(this, arguments);
                 if (depth || !active || Project !== project || !selectionWorkspace()) return run();
+                if (mode === 'workspace') {
+                    // 5.x reconciles selection synchronously near the end of
+                    // Mode.select(). Its initial context is the outgoing mode.
+                    // Only accelerate the incoming mode's stock membership
+                    // checks. Keep mode events, tool setup and callbacks native.
+                    if (!cachedModes.has(this.id) || this !== Modes.options[this.id] ||
+                        Project.selected_elements.length < bulkSelectionThreshold ||
+                        Transformer.dragging || Undo.current_save) return run();
+                    return synchronize(run, null, this.id);
+                }
                 if (mode === 'click') return synchronize(run, this);
                 if (mode === 'element' && !(arguments[0]?.shiftKey || Pressing.overrides.shift)) {
                     // A single click only needs the fast clear of the previous
@@ -247,10 +257,11 @@
             });
         }
 
-        function synchronize(run, clicking) {
+        function synchronize(run, clicking, incoming) {
             const current = arrays();
             if (!current) return run();
-            const {selected, elements, mode} = current;
+            const {selected, elements} = current;
+            const mode = incoming || current.mode;
             const reconcile = stockScan && window.updateSelection === originalSelection;
             function canPick(preview) {
                 const tool = Toolbox.selected;
@@ -264,6 +275,7 @@
             let pruned, index, phase = 0, lightCache, lights;
             function scan(callback) {
                 if (this !== elements || phase === 2 || !active || Project !== project || selectionWorkspace() !== mode ||
+                    (incoming && project.selected_elements !== selected) ||
                     project.elements !== elements) return each.apply(this, arguments);
                 const source = bulkFunctionSource(callback);
                 // 5.1 skips locked elements directly. Later versions also
@@ -308,7 +320,7 @@
                 }
                 if (phase !== 1 || !source.includes('.preview_controller.updateSelection(') ||
                     project.elements !== elements || project.selected_elements !== selected) return each.apply(this, arguments);
-                const cache = selectionSyncGuards?.();
+                const cache = !incoming && selectionSyncGuards?.();
                 if (cache && cache.records.size === elements.length) {
                     // The only listeners here belong to this cache. Collect
                     // the highlight delta in the same pass as the outlines.
@@ -392,7 +404,10 @@
                 return withBulkMethod(elements, 'forEach', scan, () => !reconcile ? run() : linearHost ? highlightRun() :
                     withBulkMethod(elements, 'includes', contains, highlightRun));
             } finally {
-                if (phase) stats.bulkSync++;
+                if (phase) {
+                    stats.bulkSync++;
+                    if (incoming) stats.modeSelectionSync++;
+                }
             }
         }
 
@@ -407,6 +422,10 @@
                 if (TickUpdates.Run === runBulkTick) TickUpdates.Run = tick;
                 if (bulkSelectionSync === synchronize) bulkSelectionSync = null;
             });
+        }
+        stats.modeSelectionSync = 0;
+        if (stockScan && !linearHost && typeof Mode === 'function') {
+            wrap(Mode.prototype, 'select', ['.unselect()', 'updateSelection()', 'select_mode'], 'workspace');
         }
         for (const id of ['select_all', 'unselect_all']) {
             const handler = SharedActions.actions?.[id]?.find(a => a.subject === 'outliner');

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import * as THREE from 'three';
 
-const source = ['geometry', 'frustum', 'group_batches', 'selection_batches', 'rigid_mesh', 'selection_controls', 'large_selection', 'paint_grid', 'viewport_modes', 'model', 'bulk_commit', 'edit_events', 'schedule', 'renderer', 'viewport_ui', 'hover_index'].map(name =>
+const source = ['geometry', 'frustum', 'group_batches', 'selection_batches', 'rigid_mesh', 'selection_controls', 'large_selection', 'paint_grid', 'viewport_modes', 'model', 'mode_switch', 'bulk_commit', 'edit_events', 'schedule', 'renderer', 'viewport_ui', 'hover_index'].map(name =>
     readFileSync(new URL('../mcmo_src/vbo/' + name + '.js', import.meta.url), 'utf8')).join('\n');
 
 function fixture(count, materialCount = 1) {
@@ -30,7 +30,7 @@ function fixture(count, materialCount = 1) {
     const context = {
         THREE, Cube, Float32Array, Uint8Array, Uint16Array, Project: project,
         Canvas: {scene, emptyMaterials: materials}, Texture: {all: []},
-        state: {enabled: true}, Preview: {}, Mode: {selected: {id: 'edit'}}, Transformer: {}, Undo: {},
+        state: {enabled: true}, Preview: {}, Mode: {selected: {id: 'edit'}}, Modes: {}, Transformer: {}, Undo: {},
         performance: {now: () => now},
         safe: fn => fn(), // Surface any optional UI setup failure in the headless fixture.
         Toolbox: {selected: {id: 'move_tool'}}, settings: {}, updateFloatingWidget() {}
@@ -38,7 +38,8 @@ function fixture(count, materialCount = 1) {
     const api = vm.runInNewContext(source + `
         activeProject = Project;
         const bulkSelectionThreshold = 128;
-        ({ModelBuffers, renderers, auditLimit, markCubeDirty, markHighlight, invalidateElements, installPreviewRenderer, uninstallPreviewRenderer})
+        ({ModelBuffers, ViewFrustum, renderers, auditLimit, markCubeDirty, markHighlight, setPaintNativeTarget,
+            invalidateElements, switchWorkspace, markBuffersStale, installPreviewRenderer, uninstallPreviewRenderer})
     `, context);
     function build() {
         const cache = new api.ModelBuffers(project, scene);
@@ -92,6 +93,92 @@ test('paint grid batches detect replacement attributes, colors, layers, callback
     assert.equal(mesh.grid_box.parent, mesh);
     cache.dispose();
     assert.equal(cache.paintGrid.vertices, 0);
+});
+
+test('brush transitions retain branch lists, both bone grids and independent vertex edits', () => {
+    const f = fixture(8);
+    f.Mode.selected.id = 'paint';
+    f.Modes.paint = true;
+    f.settings.painting_grid = {value: true};
+    const parent = new THREE.Object3D();
+    parent.isGroup = true;
+    f.root.add(parent);
+    for (const [i, {mesh}] of f.elements.entries()) {
+        if (i >= 4) parent.add(mesh);
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute([0,0,0,1,0,0], 3));
+        const grid = new THREE.LineSegments(geo, new THREE.LineBasicMaterial());
+        Object.assign(grid, {name: mesh.name + '_grid_box', no_export: true, renderOrder: 2, frustumCulled: false});
+        mesh.add(grid);
+        mesh.grid_box = grid;
+    }
+    const cache = f.build();
+    f.renderers.set({}, {cache});
+    const lists = Array.from(cache.branches.values(), b => [b, b.view.children, b.view.children.slice()]);
+    const copied = cache.paintGrid.stats.copiedVertices;
+    for (const i of [1, 2, 7, 4, 0, -1]) {
+        const cube = f.elements[i];
+        f.setPaintNativeTarget(cube);
+        assert.ok(cache.prepare());
+        assert.equal(cache.nativeCubes.size, Number(!!cube));
+        assert.equal(cache.paintGrid.stats.copiedVertices, copied);
+        for (const [branch, list, old] of lists) {
+            assert.equal(branch.view.children, list);
+            const hit = cube?.mesh.parent === branch.parent;
+            assert.equal(list.length, old.length + Number(hit));
+            assert.ok(old.every((child, n) => child === list[n]));
+            if (hit) {
+                assert.equal(list.at(-1).geometry, cube.mesh.geometry);
+                assert.ok(!list.at(-1).children.includes(cube.mesh.grid_box));
+                assert.ok(cube.mesh.children.includes(cube.mesh.grid_box));
+            }
+        }
+    }
+    const cube = f.elements[0], record = cache.records.get(cube);
+    f.setPaintNativeTarget(cube);
+    const attr = cube.mesh.geometry.attributes.position;
+    attr.setX(0, 12);
+    attr.needsUpdate = true;
+    f.markCubeDirty({element: cube});
+    assert.ok(cache.prepare());
+    f.setPaintNativeTarget(null);
+    assert.ok(cache.prepare());
+    assert.equal(record.page.mesh.geometry.attributes.position.getX(0), 12);
+    cache.dispose();
+});
+
+test('ordered animation bounds include Cube pivots and refit only parent transforms on playback', () => {
+    const f = fixture(1);
+    f.Mode.selected.id = 'animate';
+    const cube = f.elements[0];
+    cube.mesh.position.x = 50;
+    cube.mesh.rotation.z = .33;
+    f.root.position.x = -50;
+    const cache = f.build();
+    const entry = {mesh: cube.mesh, record: cache.records.get(cube), slot: 0};
+    const position = cube.mesh.geometry.attributes.position;
+    const bulk = {entries: [entry], body: {geometry: {attributes: {position}}},
+        edges: {geometry: {attributes: {position: {array: new Float32Array(48)}}}}};
+    const camera = new THREE.OrthographicCamera(-2, 2, 2, -2, .1, 20);
+    camera.position.z = 6;
+    camera.updateMatrixWorld(true);
+    const cull = new f.ViewFrustum(cache);
+    cull.enabled = true;
+    cull.updateCamera(camera);
+    cull.filterRigid(bulk);
+    assert.ok(entry.block.visible && entry.block.world.containsPoint(new THREE.Vector3()));
+    const bounds = entry.block.box;
+    cull.expand = () => assert.fail('a pose change must reuse local bounds');
+    f.root.position.x = 20;
+    cache.view.updateMatrixWorld(true);
+    cull.filterRigid(bulk);
+    assert.equal(entry.block.box, bounds);
+    assert.equal(cull.stats.culledSlots, 1);
+    f.root.position.x = -50;
+    cache.view.updateMatrixWorld(true);
+    cull.filterRigid(bulk);
+    assert.equal(cull.stats.culledSlots, 0);
+    cache.dispose();
 });
 
 test('animated bones reuse the native pose but late parent scaling still updates picking matrices', () => {
@@ -897,6 +984,98 @@ test('full-rate submissions only flush after repeated stalls and stop when the v
     draw(7);
     assert.equal(flushes, afterTimeout);
     f.uninstallPreviewRenderer(f.renderers.get(renderer));
+});
+
+function switchingView() {
+    const f = fixture(128);
+    const renderer = {render: scene => scene, getRenderTarget: () => null, shadowMap: {enabled: false}};
+    const preview = f.Preview.selected = {renderer, camera: new THREE.PerspectiveCamera()};
+    f.installPreviewRenderer(preview);
+    const binding = f.renderers.get(renderer);
+    function select(id) {
+        f.Mode.selected = {id};
+        f.switchWorkspace({mode: f.Mode.selected});
+        renderer.render(f.scene, preview.camera);
+        return binding.cache;
+    }
+    return {...f, binding, select};
+}
+
+test('mode cache retains the same pages and drops every parked buffer on invalidation or shutdown', () => {
+    const f = switchingView(), edit = f.select('edit'), paint = f.select('paint'), animation = f.select('animate');
+    const first = [...edit.pages][0];
+    const versions = [first.mesh.geometry.attributes.position.version, first.mesh.geometry.index.version];
+    assert.equal(f.select('edit'), edit);
+    assert.deepEqual([first.mesh.geometry.attributes.position.version, first.mesh.geometry.index.version], versions);
+    assert.equal(f.select('paint'), paint);
+    assert.equal(f.select('animate'), animation);
+    assert.equal(f.binding.inactive.size, 2);
+    f.markBuffersStale();
+    assert.equal(f.binding.inactive.size, 0);
+    assert.ok(!edit.pages.size && !paint.pages.size);
+    const fresh = f.select('edit');
+    assert.notEqual(fresh, edit);
+    const other = f.select('paint');
+    f.uninstallPreviewRenderer(f.binding);
+    assert.ok(!fresh.pages.size && !other.pages.size && !animation.pages.size);
+});
+
+test('mode cache rejects edited, replaced, moved, hidden or incompatible sources before the first draw', () => {
+    for (const change of [
+        (f, c) => { c.mesh.geometry.attributes.position.setX(0, 15); f.invalidateElements([c]); },
+        (f, c) => { c.mesh.geometry.setAttribute('uv', c.mesh.geometry.attributes.uv.clone()); },
+        (f, c) => { c.mesh.position.x += 5; },
+        (f, c) => { c.mesh.visible = false; },
+        (f, c) => { c.mesh.onBeforeRender = () => {}; },
+        (f, c) => { c.mesh.geometry.attributes.normal.needsUpdate = true; }
+    ]) {
+        const f = switchingView(), edit = f.select('edit');
+        f.select('paint');
+        change(f, f.elements.at(-1));
+        const rebuilt = f.select('edit');
+        assert.notEqual(rebuilt, edit, String(change));
+        assert.equal(edit.pages.size, 0);
+        f.uninstallPreviewRenderer(f.binding);
+    }
+});
+
+test('a second viewport releases retained mode pages and cannot borrow the first WebGL buffers', () => {
+    const f = switchingView(), edit = f.select('edit');
+    f.select('paint');
+    assert.equal(f.binding.inactive.get('edit'), edit);
+    const renderer = {render: scene => scene, getRenderTarget: () => null, shadowMap: {enabled: false}};
+    const other = {renderer, camera: new THREE.PerspectiveCamera()};
+    f.installPreviewRenderer(other);
+    assert.equal(f.binding.inactive.size, 0);
+    assert.equal(edit.pages.size, 0);
+    const main = f.select('edit');
+    renderer.render(f.scene, other.camera);
+    const second = f.renderers.get(renderer);
+    assert.notEqual([...main.pages][0].mesh.geometry, [...second.cache.pages][0].mesh.geometry);
+    f.uninstallPreviewRenderer(second);
+    f.uninstallPreviewRenderer(f.binding);
+});
+
+test('mode cache reconciles selection and pre-existing highlights, and bounds inactive retention', () => {
+    const f = switchingView(), edit = f.select('edit'), cube = f.elements.at(-1);
+    f.select('paint');
+    cube.selected = true;
+    assert.equal(f.select('edit'), edit);
+    assert.equal(edit.nativeCubes.get(cube.mesh), cube);
+    f.select('animate');
+    cube.selected = false;
+    const highlight = cube.mesh.geometry.attributes.highlight;
+    highlight.array.fill(1);
+    highlight.needsUpdate = true;
+    assert.equal(f.select('edit'), edit);
+    const record = edit.records.get(cube);
+    assert.equal(record.page.mesh.geometry.attributes.highlight.getX(record.slot * 24), 1);
+    assert.equal(edit.nativeCubes.size, 0);
+    record.page.capacity = 20000;
+    f.select('paint');
+    assert.equal(edit.pages.size, 0);
+    assert.ok(!f.binding.inactive.has('edit'));
+    f.uninstallPreviewRenderer(f.binding);
 });
 
 test('invalid VBO pages are disposed before building replacement geometry', () => {

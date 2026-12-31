@@ -2,7 +2,7 @@
     'use strict';
 
     const PLUGIN_ID = 'multi_cube_mesh_optimizer';
-    const VERSION = '2.1';
+    const VERSION = '2.2';
     const enabledProjects = new WeakSet();
     const listeners = [];
     const bufferListeners = [];
@@ -20,6 +20,7 @@
             bulk_transform: true,
             cube_hover: true,
             vue_panels: true,
+            resize_preview: true,
             timeline_elements: true,
             uv_panel_enabled_when_optimized: true,
             uv_panel_selected_cube_limit: 5

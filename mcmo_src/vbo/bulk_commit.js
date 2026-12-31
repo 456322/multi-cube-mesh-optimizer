@@ -25,11 +25,12 @@
 
     function stockBulkGeometry(controller) {
         const source = bulkFunctionSource(controller.updateGeometry);
+        const grid = controller.updatePixelGrid;
         const vertices = source.match(/\[([\w$]+)\[2\],\1\[3\],\1\[6\],\1\[7\],/);
         return vertices && source.includes('[' + bulkEdgePoints.map(i => vertices[1] + '[' + i + ']').join(',') + ']') &&
             ['.setShape(', '.computeBoundingBox()', '.computeBoundingSphere()', '.outline.geometry.setFromPoints(',
                 'this.updatePixelGrid(', 'this.dispatchEvent("update_geometry"'].every(k => source.includes(k)) &&
-            bulkFunctionSource(controller.updatePixelGrid).includes('settings.pixel_grid.value') &&
+            bulkFunctionSource(pixelGridSources.get(grid) || grid).includes('settings.pixel_grid.value') &&
             settings.pixel_grid?.value === false;
     }
 
